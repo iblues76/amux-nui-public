@@ -2,6 +2,15 @@
 
 What changed in each release of amux-nui-public, newest first. From 0.3.0 on, every release is a git tag (`v0.3.1`) and a tarball on the [download page](https://amux.nuilab.org/download/).
 
+## 0.7.9 — 2026-11-28
+
+This release bundles amux 0.9.25. Update the server on a machine you drive with `amux -H` to start keyed sessions there.
+
+- **API keys for codex, gemini and opencode.** `--account <key name>` now works for these three agents too, with the same key files as Claude's API-key accounts (`~/.config/claude-code/api/<key name>.key`, mode 600). codex runs on an OpenAI key through a key-only model provider, so its ChatGPT login is not used. gemini runs on a Gemini API key, with its auth type forced to the key by a system-settings file that keeps the machine's own system settings. opencode gets the key of the provider its model names as its only credential, so it cannot fall back to a stored login or a subscription; the model must be named (`--model anthropic/<model>`) and is checked against OpenCode's list, read with that key. The key is read by the session's own shell and never appears on a command line. Without `--account`, each agent keeps its own login, as before. See [docs/accounts.md](docs/accounts.md#api-keys-for-codex-gemini-and-opencode).
+- **A key of the wrong kind is refused by name** ("codex runs on an OpenAI API key; 'lab' is an anthropic key"). P, T and X stay Claude's subscriptions: `--account team` for codex is refused.
+- **`amux account <name> <key name>` and `amux account <name> none`** store a key or put the session back on the agent's own login; a running session restarts on the change. `amux start <name> --account none` leaves a stored key out for one launch.
+- **Where it shows:** `amux ls` marks keyed sessions `A:cx:`, `A:gm:` and `A:oc:`, here and through `amux -H`, and `amux info` shows the key's name or "its own login". The server's create, start, re-register and account routes follow the same rules, and hand a keyed start to the amux CLI, as they do a sandboxed one.
+
 ## 0.7.8 — 2026-11-27
 
 This release bundles amux 0.9.24. It works through the consistency audit: the same command behaves and reads the same on this machine and through `amux -H <box>`. Update the server on every machine you drive.

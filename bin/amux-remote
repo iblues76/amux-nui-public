@@ -452,7 +452,8 @@ def acct_prefix(s):
     p = (s.get("provider") or "claude").strip().lower()
     code = PROV_CODE.get(p, p[:2] or "??")
     if a:
-        return ACCT_LETTER.get(a, "P") + ":" + code + ":"
+        # any other name is an API key (claude, and since 2026-11-28 codex/gemini/opencode)
+        return ACCT_LETTER.get(a, "A") + ":" + code + ":"
     return code + ":"
 def acct_col(p):
     out = ""
@@ -460,6 +461,7 @@ def acct_col(p):
     if p.startswith("T:"): out, p = f"{BYELLOW}T:{R}", p[2:]
     elif p.startswith("X:"): out, p = f"{BMAGENTA}X:{R}", p[2:]
     elif p.startswith("P:"): out, p = f"{BBLUE}P:{R}", p[2:]
+    elif p.startswith("A:"): out, p = (f"\033[1;38;5;214mA:{R}" if BOLD else "A:"), p[2:]
     if p:
         col = PROV_COL.get(p, BOLD) if BOLD else BOLD   # BOLD is "" when colors are off
         out += col + p + R
@@ -830,7 +832,7 @@ cmd_reg() {
   require_config
   local mode="$1"; shift
   local name="${1:-}"; shift || true
-  local usage="$ME $BOX_ARG $mode <name> --provider claude|codex|gemini|opencode|iterm2|agy [--dir <path>] [--model <m>] [--account P|T|X] [--full-access | --net-sandbox | --full-sandbox] [--autoprompt] [--partners] [--desc <text>] [--worktree] [agent flags...]"
+  local usage="$ME $BOX_ARG $mode <name> --provider claude|codex|gemini|opencode|iterm2|agy [--dir <path>] [--model <m>] [--account P|T|X|<api key>] [--full-access | --net-sandbox | --full-sandbox] [--autoprompt] [--partners] [--desc <text>] [--worktree] [agent flags...]"
   [[ "$mode" == exec ]] && usage="$usage [--no-attach] [--cc|--plain|--mosh] [--color <c>] (--provider required for a new session)"
   [[ -n "$name" && "$name" != -* ]] || usage_die "$usage"
   # a NEW name: the rule `amux register` and the box's server apply (no dots). Until
@@ -1161,7 +1163,7 @@ for d in items:
     acct = d.get("account") or ""
     state = d.get("state") or ("agent" if d.get("running") else "stopped")
     if mode == "porcelain":
-        print("\t".join([name, state, prov, acct if prov in ("claude", "iterm2") else "",
+        print("\t".join([name, state, prov, acct if prov in ("claude", "iterm2", "codex", "gemini", "opencode") else "",
                          d.get("dir") or "", d.get("flags") or ""]))
         continue
     print(B + name + R)
@@ -1171,6 +1173,8 @@ for d in items:
     if prov in ("claude", "iterm2"):
         a = acct or "personal"
         print("  account:  %s (%s)" % (a, badge(a)))
+    elif prov in ("codex", "gemini", "opencode"):
+        print("  account:  " + ("%s (A, an API key)" % acct if acct else "its own login"))
     if state == "agent":
         print("  status: " + G + "running" + R)
     elif state == "shell":
@@ -1368,7 +1372,9 @@ if not a:
     prov = (d.get("provider") or cfg.get("CC_PROVIDER") or "claude")
     if prov in ("claude", "iterm2"):
         a = (cfg.get("CC_ACCOUNT") or "personal")
-print(a if a else "(no account: not a claude/iterm2 session)")'
+    elif prov in ("codex", "gemini", "opencode"):
+        a = "(its own login)"
+print(a if a else "(no account or API key: " + str(d.get("provider") or "this agent") + ")")'
     return
   fi
   new=$(_norm_account "$new") || exit 1
@@ -1649,7 +1655,7 @@ ${BOLD}Commands${RESET} ${DIM}(after the box name)${RESET}
   ${CYAN}send${RESET} <name> <text...>   send text/prompt to a session (+ Enter)
                           ${DIM}send <name> --keys <key>... sends named keys instead: C-c, Enter, Escape,${RESET}
                           ${DIM}Tab, Up/Down, F1-F12, y/n/q … (the box sends named keys only)${RESET}
-  ${CYAN}exec${RESET} <name> --provider <p> [--account P|T|X] [--dir <p>] [--model <m>] [--full-access] [--net-sandbox|--full-sandbox] [--autoprompt] [--partners] [--desc <t>] [--worktree] [agent flags...] [--no-attach] [--cc|--plain|--mosh] [--color <c>]
+  ${CYAN}exec${RESET} <name> --provider <p> [--account P|T|X|<api key>] [--dir <p>] [--model <m>] [--full-access] [--net-sandbox|--full-sandbox] [--autoprompt] [--partners] [--desc <t>] [--worktree] [agent flags...] [--no-attach] [--cc|--plain|--mosh] [--color <c>]
                           ${DIM}register + start in one step, like the local 'amux exec': the agent flags the${RESET}
                           ${DIM}local amux stores (--model, --effort, --permission-mode, --append-system-prompt, …,${RESET}
                           ${DIM}--opt=value too) are stored on the box; any other option or word goes to this${RESET}

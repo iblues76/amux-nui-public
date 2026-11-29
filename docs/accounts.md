@@ -12,7 +12,7 @@ This page is for when you have several subscriptions, for example a personal pla
 
 All three are optional. A machine with no slot files uses Claude Code's own `/login`. The names are only labels, so `team` does not have to be a Team plan.
 
-Accounts apply only to claude sessions (and to iTerm2 tabs, which run claude). For codex, gemini, opencode and agy, `--account` is accepted and ignored.
+Subscription accounts apply only to claude sessions (and to iTerm2 tabs, which run claude). codex, gemini and opencode can run on an API key instead, see [API keys for codex, gemini and opencode](#api-keys-for-codex-gemini-and-opencode). For agy, `--account` is ignored.
 
 ## 1. Create a token for each account
 
@@ -109,3 +109,25 @@ amux start notes --account lab                                         # one lau
 ```
 
 At launch amux exports `ANTHROPIC_API_KEY` from that file, so the key never appears on a command line, and drops the subscription token for that session. `amux ls` marks the session `A:cc:`. The first time Claude Code sees a new key it may ask once, in the pane, whether to use it. A file that other users can read is refused: `chmod 600` it.
+
+## API keys for codex, gemini and opencode
+
+codex, gemini and opencode have no subscription accounts in amux, but each can run on a named API key from the same folder, with the same flag. Without `--account`, each keeps its own login, as before.
+
+| Agent | Key | What amux does at launch |
+|---|---|---|
+| codex | an OpenAI key | runs codex through a key-only model provider that reads `OPENAI_API_KEY`; the ChatGPT login is not used |
+| gemini | a Gemini API key | exports `GEMINI_API_KEY` and forces the auth type to the key with a system-settings file, which keeps the machine's own system settings |
+| opencode | the key of the provider the model names | gives OpenCode that key as its only credential, so it cannot pick a stored login or a subscription; the model must be named |
+
+```sh
+amux exec review --provider codex --dir ~/app --account openai-lab
+amux exec docs --provider gemini --dir ~/docs --account gemini-lab
+amux exec calc --provider opencode --dir ~/calc --account lab --model anthropic/<model>
+```
+
+OpenCode lists a cloud provider's models only when it has a key for that provider, so amux checks the model name against `opencode models <provider>` read with the session's key. A key amux does not recognise (DeepInfra, for example) goes to the provider the model names.
+
+`amux account <name> <key name>` stores a key and `amux account <name> none` puts the session back on the agent's own login; a running session restarts on the change. `amux start <name> --account none` leaves a stored key out for one launch.
+
+amux reads a key's kind from its first characters and refuses one of the wrong kind by name, for example an Anthropic key for codex. P, T and X stay Claude's: `--account team` for codex is refused. `amux ls` marks these sessions `A:cx:`, `A:gm:` and `A:oc:`. As with Claude, the key is read inside the session's own shell and never appears on a command line, and through `amux -H <box>` the key file must be on that machine.

@@ -4,7 +4,7 @@ amux-nui-public is a build of [**amux**](https://github.com/mixpeek/amux) that i
 
 It is the setup that I use every day, with the personal parts taken out. It contains no machine names, accounts, addresses or credentials, so you add your own.
 
-**Version 0.7.8**, which bundles a modified **amux 0.9.24** (`bin/amux`, `bin/amux-server.py`, `bin/amux-remote`). `amux version` prints both numbers.
+**Version 0.7.9**, which bundles a modified **amux 0.9.25** (`bin/amux`, `bin/amux-server.py`, `bin/amux-remote`). `amux version` prints both numbers.
 
 It runs on **macOS** and **Linux**, and on **Windows inside WSL2**. [What you need](#what-you-need) lists what each system needs.
 
@@ -72,11 +72,13 @@ If you have more than one Claude subscription, for example a personal plan and a
 
 ```sh
 amux exec api --provider claude --dir ~/projects/api --account team
-amux account api personal          # change it later (session stopped)
+amux account api personal          # change it later (a running session restarts)
 amux ls                            # P:cc:api / T:cc:api / X:cc:api
 ```
 
 You create up to three slots (`personal`, `team`, `team2`, or `P`/`T`/`X`). Each slot is a mode-600 file that holds a token from `claude setup-token`. [docs/accounts.md](docs/accounts.md) explains how to create the tokens, how to store them so that they never appear on your screen or in your shell history, and why you then run `claude auth logout`. If you have one subscription and sign in with `/login`, you do not need any of this.
+
+A session can also bill an API key per token instead, with the same flag: `--account <key name>`, where the key is a mode-600 file `~/.config/claude-code/api/<key name>.key`. That works for claude (an Anthropic key), codex (an OpenAI key), gemini (a Gemini key) and opencode (the key of the provider its model names). See [docs/accounts.md](docs/accounts.md#api-keys-for-codex-gemini-and-opencode).
 
 ## More than one computer
 
@@ -198,7 +200,7 @@ Every command prints its help with `-h`.
 
 ## Docs
 
-- [**accounts.md**](docs/accounts.md): how to bill each session to a different Claude subscription
+- [**accounts.md**](docs/accounts.md): how to bill each session to a different Claude subscription, or to an API key (claude, codex, gemini, opencode)
 - [**auth.md**](docs/auth.md): the two ways to sign in to Claude Code, and what each one lets you do
 - [**remote.md**](docs/remote.md): how to reach the amux sessions on your other machines
 - [**statusline.md**](docs/statusline.md): what each part of the status line means, and how to install it, adjust it and remove it

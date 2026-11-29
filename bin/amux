@@ -8,8 +8,8 @@
 
 set -euo pipefail
 
-CC_VERSION="0.9.24"
-CC_RELEASE="0.7.8"   # this repository's release: the VERSION file (tools/selftest checks they agree)
+CC_VERSION="0.9.25"
+CC_RELEASE="0.7.9"   # this repository's release: the VERSION file (tools/selftest checks they agree)
 _RESUME_TARGET=""
 _RESUME_SKIPPED=""
 
@@ -634,6 +634,111 @@ provider_uses_account() {
   [[ "$1" == "claude" || "$1" == "iterm2" ]]
 }
 
+# API KEYS FOR THE OTHER AGENTS (2026-11-28): codex, gemini and opencode can run on a
+# named API key too (--account <key name>). They have no subscription accounts: P / T /
+# X stay Claude's, and without a key each agent keeps its own login. The key lives in
+# the same <name>.key files as Claude's API keys and reaches the agent the same way:
+# read by the pane's shell ($(<file) is a builtin), so it is on no command line.
+#   codex     an OpenAI key, through a key-only model provider (-c model_providers...)
+#             whose env_key is OPENAI_API_KEY; the ChatGPT login is not used.
+#   gemini    a Gemini API key in GEMINI_API_KEY, with the auth type forced to the key
+#             by a system-settings file (it outranks the user's own settings).
+#   opencode  the key of the provider the session's model names, given to OpenCode as
+#             its whole credential set (OPENCODE_AUTH_CONTENT), so no stored login
+#             (a subscription) can be picked instead. The model must be named.
+provider_takes_key() {
+  [[ "$1" == "codex" || "$1" == "gemini" || "$1" == "opencode" ]]
+}
+
+# What a key file holds, from its prefix (read here, never printed):
+# anthropic | openai | google | openrouter | unknown. A key must also be plain
+# key characters, since the shell puts it into an environment variable (and, for
+# opencode, into JSON): "bad" when it is not.
+api_key_kind() {
+  local k
+  k=$(<"$1") 2>/dev/null || { printf 'unknown'; return; }
+  if [[ -z "$k" || ! "$k" =~ ^[A-Za-z0-9._-]+$ ]]; then unset k; printf 'bad'; return; fi
+  case "$k" in
+    sk-ant-*) printf 'anthropic' ;;
+    sk-or-*)  printf 'openrouter' ;;
+    sk-*)     printf 'openai' ;;
+    AIza*)    printf 'google' ;;
+    *)        printf 'unknown' ;;
+  esac
+  unset k
+}
+
+# The provider an opencode model id names ("anthropic/claude-x" -> anthropic).
+_oc_model_provider() { local m="$1"; [[ "$m" == */* ]] && printf '%s' "${m%%/*}"; }
+
+# A system-settings file for gemini on an API key: the box's own system settings (if
+# any) with security.auth.selectedType = gemini-api-key. System settings outrank the
+# user's ~/.gemini/settings.json, whose oauth choice would otherwise ignore the key.
+gemini_key_settings_file() {
+  local out="$CC_HOME/gemini-apikey-system-settings.json"
+  python3 - "$out" "${GEMINI_CLI_SYSTEM_SETTINGS_PATH:-}" <<'PYEOF' || die "could not write $out (gemini on an API key needs it)"
+import json, os, sys, tempfile, platform
+out, given = sys.argv[1], sys.argv[2]
+cands = [given] if given and os.path.abspath(given) != os.path.abspath(out) else []
+cands.append("/Library/Application Support/GeminiCli/settings.json" if platform.system() == "Darwin"
+             else "/etc/gemini-cli/settings.json")
+base = {}
+for c in cands:
+    try:
+        base = json.load(open(c)); break
+    except Exception:
+        continue
+if not isinstance(base, dict):
+    base = {}
+sec = base.get("security")
+if not isinstance(sec, dict):
+    sec = {}
+auth = sec.get("auth")
+if not isinstance(auth, dict):
+    auth = {}
+auth["selectedType"] = "gemini-api-key"
+sec["auth"] = auth
+base["security"] = sec
+os.makedirs(os.path.dirname(out), exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out), prefix=".gemini-settings.")
+with os.fdopen(fd, "w") as f:
+    json.dump(base, f, indent=2); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, out)
+PYEOF
+  printf '%s' "$out"
+}
+
+# Shell prelude for a codex / gemini / opencode session on API key $2; $1 the provider,
+# $3 (opencode) the provider its model names. Refuses a key of the wrong kind by name.
+key_shell_setup() {
+  local prov="$1" acct="$2" pid="${3:-}" f kind m
+  f=$(api_key_file "$acct")
+  [[ -f "$f" ]] || die "the API key '$acct' has no key file here ($f)"
+  m=$(_file_mode "$f")
+  [[ "$m" == 600 || "$m" == 400 ]] || die "the API key file $f is mode $m; make it private first: chmod 600 $f"
+  kind=$(api_key_kind "$f")
+  [[ "$kind" != bad ]] || die "the key file $f holds more than a key (only letters, digits, . _ - are expected): write only the key into it"
+  case "$prov" in
+    codex)
+      [[ "$kind" == openai || "$kind" == unknown ]] \
+        || die "codex runs on an OpenAI API key; '$acct' is $( [[ $kind == anthropic ]] && echo an || echo a) $kind key"
+      printf 'export OPENAI_API_KEY="$(<%q)"; ' "$f" ;;
+    gemini)
+      [[ "$kind" == google || "$kind" == unknown ]] \
+        || die "gemini runs on a Gemini API key; '$acct' is $( [[ $kind == anthropic || $kind == openai || $kind == openrouter ]] && echo an || echo a) $kind key"
+      printf 'export GEMINI_API_KEY="$(<%q)"; export GEMINI_CLI_SYSTEM_SETTINGS_PATH=%q; ' "$f" "$(gemini_key_settings_file)" ;;
+    opencode)
+      [[ "$pid" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "opencode on an API key needs the model named as <provider>/<model> (got '${pid:-none}')"
+      case "$kind" in
+        anthropic|openai|google|openrouter)
+          [[ "$pid" == "$kind" ]] \
+            || die "the key '$acct' is $( [[ $kind == anthropic || $kind == openai || $kind == openrouter ]] && echo an || echo a) $kind key, but the model is a $pid model: name a $kind/<model> (opencode models $kind lists them)" ;;
+      esac
+      printf 'export OPENCODE_AUTH_CONTENT="{\\"%s\\":{\\"type\\":\\"api\\",\\"key\\":\\"$(<%q)\\"}}"; ' "$pid" "$f" ;;
+    *) die "provider '$prov' does not run on an API key" ;;
+  esac
+}
+
 # One-letter badge for listings: P / T / X, and A for an API-key account.
 account_badge() {
   case "$1" in
@@ -770,6 +875,12 @@ _ls_prefix() {
                badge=A; [[ -n "$BOLD" ]] && bcol=$'\033[1;38;5;214m'
              else badge=P; bcol="$BBLUE"; fi ;;
     esac ;;
+  # codex / gemini / opencode on an API key (2026-11-28) get the same A; on their own
+  # login they keep no letter.
+  codex|gemini|opencode)
+    if [[ "$2" != personal ]] && is_api_account "$2"; then
+      badge=A; [[ -n "$BOLD" ]] && bcol=$'\033[1;38;5;214m'
+    fi ;;
   esac
   if [[ -n "$badge" ]]; then
     _PRE="$badge:$code:"; _PRE_COL="${bcol}${badge}:${RESET}${ccol}${code}:${RESET}"
@@ -1049,15 +1160,17 @@ parse_claude_flags() {
         ;;
       # Which Claude subscription identity (personal | team | team2, or P | T | X) — stored
       # as CC_ACCOUNT in the session .env for claude/iterm2 sessions only.
+      # codex / gemini / opencode (2026-11-28): only an API key name, or none (back to
+      # the agent's own login); resolve_account_for_write checks that per provider.
       --account)
         [[ -n "${2:-}" ]] || die "--account needs a value (one of: $AMUX_ACCOUNTS, P / T / X, or the name of an API key)"
         CC_ACCOUNT_OPT=$(normalize_account "$2")
-        validate_account "$CC_ACCOUNT_OPT"
+        [[ "$CC_ACCOUNT_OPT" == none ]] || validate_account "$CC_ACCOUNT_OPT"
         shift 2
         ;;
       --account=*)
         CC_ACCOUNT_OPT=$(normalize_account "${1#--account=}")
-        validate_account "$CC_ACCOUNT_OPT"
+        [[ "$CC_ACCOUNT_OPT" == none ]] || validate_account "$CC_ACCOUNT_OPT"
         shift
         ;;
       # Which agent to run (claude | codex | gemini | opencode | agy) — stored
@@ -1245,10 +1358,34 @@ cmd_register() {
 #   --account flag  >  the existing session's stored choice  >  the terminal's
 resolve_account_for_write() {
   local provider="$1" file="$2" account=""
-  if ! provider_uses_account "$provider"; then
-    [[ -n "${CC_ACCOUNT_OPT:-}" ]] && echo "${YELLOW}note:${RESET} --account is ignored for provider '$provider' (accounts are a Claude thing)" >&2
+  if provider_takes_key "$provider"; then
+    # codex / gemini / opencode (2026-11-28): an API key name, kept until changed;
+    # none = back to the agent's own login. No default from the terminal: a P / T / X
+    # subscription is Claude's, and these agents never borrow it.
+    account="${CC_ACCOUNT_OPT:-}"
+    if [[ -z "$account" && -f "$file" ]]; then
+      # A key stays with the session only while it runs a key-taking agent: a key a
+      # Claude session used is not handed on when the session switches to codex.
+      local _sp
+      _sp=$(sed -n 's/^CC_PROVIDER="\{0,1\}\([a-z0-9]*\)"\{0,1\}$/\1/p' "$file" | head -1)
+      if provider_takes_key "${_sp:-claude}"; then
+        account=$(sed -n 's/^CC_ACCOUNT="\{0,1\}\([A-Za-z0-9._-]*\)"\{0,1\}$/\1/p' "$file" | head -1)
+        is_api_account "$account" || account=""
+      fi
+    fi
+    [[ "$account" == none ]] && return 0
+    [[ -z "$account" ]] && return 0
+    is_api_account "$account" \
+      || die "$provider runs on its own login or on an API key: --account takes an API key name here (or none), not '$account' (P / T / X are Claude subscriptions)"
+    validate_account "$account"
+    printf '%s' "$account"
     return 0
   fi
+  if ! provider_uses_account "$provider"; then
+    [[ -n "${CC_ACCOUNT_OPT:-}" ]] && echo "${YELLOW}note:${RESET} --account is ignored for provider '$provider' (it has no accounts or API keys in amux)" >&2
+    return 0
+  fi
+  [[ "${CC_ACCOUNT_OPT:-}" != none ]] || die "--account none is for codex, gemini and opencode sessions; a Claude session needs an account (personal, team, team2, or an API key name)"
   account="${CC_ACCOUNT_OPT:-}"
   if [[ -z "$account" && -f "$file" ]]; then
     account=$(sed -n 's/^CC_ACCOUNT="\{0,1\}\([A-Za-z0-9._-]*\)"\{0,1\}$/\1/p' "$file" | head -1)
@@ -1457,12 +1594,53 @@ cmd_account() {
                  [[ -n "$new" ]] || die "--account needs a value: amux account $name --account personal|team|team2|<api key name> (or P|T|X)" ;;
     --account=*) new="${new#--account=}" ;;
   esac
-  if ! provider_uses_account "$prov"; then
+  if provider_takes_key "$prov"; then
+    # codex / gemini / opencode (2026-11-28): an API key name, or none = the agent's own login.
+    local kname shown_cur shown_new
+    kname=$(stored_account "$file" "")
+    is_api_account "$kname" || kname=""
+    shown_cur="its own login"; [[ -z "$kname" ]] || shown_cur="the API key $kname"
     if [[ -z "$new" ]]; then
-      echo "$name: provider $prov has no Claude account ${DIM}(only claude/iterm2 sessions do)${RESET}"
+      echo "$name: $prov runs on ${BOLD}$shown_cur${RESET}"
       return
     fi
-    die "session '$name' runs $prov — only claude/iterm2 sessions have a Claude account (change the provider first: amux provider $name claude)"
+    new=$(normalize_account "$new")
+    if [[ "$new" != none ]]; then
+      is_api_account "$new" \
+        || die "$prov runs on its own login or on an API key: give an API key name (or none), not '$new' (P / T / X are Claude subscriptions)"
+      validate_account "$new"
+    fi
+    if [[ "$new" == "$kname" || ( "$new" == none && -z "$kname" ) ]]; then
+      echo "$name: already on $shown_cur"
+      return
+    fi
+    is_running "$name" 2>/dev/null && _was_running=1
+    python3 - "$file" "$new" <<'PYEOF' || die "failed to update $file"
+import os, re, sys, tempfile
+envf, new = sys.argv[1], sys.argv[2]
+out = [l.rstrip("\n") for l in open(envf) if not re.match(r'^CC_ACCOUNT=', l)]
+if new != "none":
+    out.append(f'CC_ACCOUNT="{new}"')
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(envf) or ".", prefix=".env.")
+with os.fdopen(fd, "w") as f:
+    f.write("\n".join(out) + "\n"); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, envf)
+PYEOF
+    shown_new="its own login"; [[ "$new" == none ]] || shown_new="the API key $new"
+    if (( _was_running )); then
+      echo "${GREEN}account${RESET} $name: now ${BOLD}$shown_new${RESET}"
+      _restart_for_change "$name" account
+    else
+      echo "${GREEN}account${RESET} $name: now ${BOLD}$shown_new${RESET} ${DIM}(takes effect on next start)${RESET}"
+    fi
+    return
+  fi
+  if ! provider_uses_account "$prov"; then
+    if [[ -z "$new" ]]; then
+      echo "$name: provider $prov has no account or API key in amux ${DIM}(claude, codex, gemini and opencode sessions do)${RESET}"
+      return
+    fi
+    die "session '$name' runs $prov, which has no account or API key in amux (claude, codex, gemini and opencode sessions do)"
   fi
   cur=$(stored_account "$file")
   if [[ -z "$new" ]]; then
@@ -1784,7 +1962,7 @@ cmd_start() {
     if (( _prov_next )); then provider_override="$_ft"; _prov_next=0; continue; fi
     if (( _color_next )); then AMUX_COLOR_ONESHOT="$_ft"; _color_next=0; continue; fi
     if (( _acct_next )); then
-      _acct_override=$(normalize_account "$_ft"); validate_account "$_acct_override"; _acct_next=0; continue
+      _acct_override=$(normalize_account "$_ft"); [[ "$_acct_override" == none ]] || validate_account "$_acct_override"; _acct_next=0; continue
     fi
     case "$_ft" in
       --fresh) _fresh=1 ;;
@@ -1799,7 +1977,7 @@ cmd_start() {
       --partners)    _partners_once=1 ;;   # one-shot: opencode partner models for this launch
       --no-partners) _partners_once=0 ;;   # one-shot: not for this launch, although stored
       --account) _acct_next=1 ;;
-      --account=*) _acct_override=$(normalize_account "${_ft#--account=}"); validate_account "$_acct_override" ;;
+      --account=*) _acct_override=$(normalize_account "${_ft#--account=}"); [[ "$_acct_override" == none ]] || validate_account "$_acct_override" ;;
       --color) _color_next=1 ;;        # one-shot tab/square color for this launch (amux color)
       --color=*) AMUX_COLOR_ONESHOT="${_ft#--color=}" ;;
       *)       _f_rest+=("$_ft") ;;
@@ -1875,11 +2053,33 @@ cmd_start() {
   fi
   # The account THIS launch runs under: one-shot flag > stored CC_ACCOUNT >
   # the launching terminal's identity (> personal). Only meaningful for claude.
-  local account
-  account="${_acct_override:-${CC_ACCOUNT:-$(default_account)}}"
-  account=$(normalize_account "$account"); validate_account "$account"
-  if [[ -n "$_acct_override" ]] && ! provider_uses_account "${CC_PROVIDER:-claude}"; then
-    echo "${YELLOW}note:${RESET} --account is ignored for provider '${CC_PROVIDER}' (accounts are a Claude thing)"
+  local account _key_acct=""
+  if provider_takes_key "${CC_PROVIDER:-claude}"; then
+    # codex / gemini / opencode (2026-11-28): an API key or the agent's own login.
+    # One-shot --account <key> / none > the stored key — kept only while the stored
+    # session runs a key-taking agent (a Claude key is not handed to start --provider codex).
+    account=""
+    if [[ -n "$_acct_override" ]]; then
+      if [[ "$_acct_override" != none ]]; then
+        is_api_account "$_acct_override" \
+          || die "${CC_PROVIDER} runs on its own login or on an API key: --account takes an API key name here (or none), not '$_acct_override' (P / T / X are Claude subscriptions)"
+        _key_acct="$_acct_override"
+      fi
+    else
+      local _stored_prov
+      _stored_prov=$(sed -n 's/^CC_PROVIDER="\{0,1\}\([a-z0-9]*\)"\{0,1\}$/\1/p' "$CC_SESSIONS/$name.env" 2>/dev/null | head -1)
+      if provider_takes_key "${_stored_prov:-claude}" && is_api_account "${CC_ACCOUNT:-}"; then
+        _key_acct="$CC_ACCOUNT"
+      fi
+    fi
+    [[ -z "$_key_acct" ]] || validate_account "$_key_acct"
+  else
+    [[ "$_acct_override" != none ]] || die "--account none is for codex, gemini and opencode sessions"
+    account="${_acct_override:-${CC_ACCOUNT:-$(default_account)}}"
+    account=$(normalize_account "$account"); validate_account "$account"
+    if [[ -n "$_acct_override" ]] && ! provider_uses_account "${CC_PROVIDER:-claude}"; then
+      echo "${YELLOW}note:${RESET} --account is ignored for provider '${CC_PROVIDER}' (it has no accounts or API keys in amux)"
+    fi
   fi
 
   # iTerm2 provider (2026-08-12): the session lives in a REAL iTerm2 tab, not
@@ -2102,13 +2302,20 @@ PYEOF
     # subscription. Build the whole launch command in python: translate
     # claude-style flags, pin a verified -m provider/model, resume the stored
     # (or newest-for-dir) session.
-    cmd=$(python3 - "$meta_file" "$dir" "${CC_FLAGS:-}" "$_oc_oneshot" "$_fresh" "${_partners:-0}" <<'PYEOF'
+    local _oc_keyfile=""
+    [[ -z "$_key_acct" ]] || _oc_keyfile=$(api_key_file "$_key_acct")
+    cmd=$(python3 - "$meta_file" "$dir" "${CC_FLAGS:-}" "$_oc_oneshot" "$_fresh" "${_partners:-0}" "$_key_acct" "$_oc_keyfile" <<'PYEOF'
 import json, os, re, shlex, subprocess, sys
 from pathlib import Path
 mf, wdir, flags = sys.argv[1], sys.argv[2], sys.argv[3]
 oneshot = sys.argv[4] if len(sys.argv) > 4 else ""
 fresh = (sys.argv[5] == "1") if len(sys.argv) > 5 else False
 partners = (sys.argv[6] == "1") if len(sys.argv) > 6 else False
+# API key (2026-11-28): --account <key name>. The model must be named; its provider's
+# models may then be cloud ones, paid by that key. The listing check below reads the
+# key file itself, so it sees what the session will see (the value is never printed).
+key_name = sys.argv[7] if len(sys.argv) > 7 else ""
+key_file = sys.argv[8] if len(sys.argv) > 8 else ""
 
 def local_providers():
     for cfg in ("opencode.jsonc", "opencode.json"):
@@ -2150,6 +2357,11 @@ def cloud_listed(model):
     env = dict(os.environ)
     if partners: env["OPENCODE_PARTNERS"] = "1"
     else: env.pop("OPENCODE_PARTNERS", None)
+    if key_file:
+        try:
+            env["OPENCODE_AUTH_CONTENT"] = json.dumps({pid: {"type": "api", "key": open(key_file).read().strip()}})
+        except Exception:
+            return None
     try:
         r = subprocess.run(["opencode", "models", pid], capture_output=True,
                            text=True, timeout=30, env=env)
@@ -2177,15 +2389,28 @@ while i < len(toks):
 if oneshot:
     model = oneshot
 
-if not model:
+if key_name:
+    if "/" not in model or not model.partition("/")[0].strip() or not model.partition("/")[2].strip():
+        print(f"ERR:opencode: a session on the API key '{key_name}' needs its model named as <provider>/<model>: add --model, for example --model anthropic/<model> (opencode models anthropic lists them)"); sys.exit(0)
+    _pid = model.partition("/")[0]
+    if not is_local(model):
+        _listed = cloud_listed(model)
+        if _listed is False:
+            print(f"ERR:opencode: model '{model}' is not in OpenCode's {_pid} list (opencode models {_pid})."); sys.exit(0)
+        if _listed is None:
+            print(f"  note: could not read 'opencode models {_pid}'; starting {model} unchecked", file=sys.stderr)
+    print(f"  model: {model} (paid by the API key {key_name})", file=sys.stderr)
+elif not model:
     env_m = os.environ.get("AMUX_OPENCODE_MODEL","").strip()
     if env_m and (is_local(env_m) or is_named_cloud(env_m)): model = env_m
     else:
         for pid, ms in local_providers().items():
             if ms: model = f"{pid}/{ms[0]}"; break
-if not model:
+if not model and not key_name:
     print("ERR:opencode: no LOCAL model available — set AMUX_OPENCODE_MODEL or add a local Ollama provider to ~/.config/opencode/opencode.json[c] (the OpenCode lane never uses the Claude subscription)"); sys.exit(0)
-if is_named_cloud(model):
+if key_name:
+    pass   # checked above: the key pays for the named model
+elif is_named_cloud(model):
     _pid = model.partition("/")[0]
     _listed = cloud_listed(model)
     if _listed is False:
@@ -2479,6 +2704,12 @@ PYEOF
     fi
     [[ "$cmd" == *"model_reasoning_effort"* ]] || cmd="$cmd -c model_reasoning_effort=medium"
     [[ "$cmd" == *"--full-auto"* || "$cmd" == *"--dangerously-bypass"* || "$cmd" == *"-a "* ]] || cmd="$cmd -a never"
+    # API key (2026-11-28): a key-only provider whose key comes from OPENAI_API_KEY (set
+    # by the pane's shell from the key file). The built-in "openai" id cannot be
+    # redefined, and requires_openai_auth=false keeps the ChatGPT login out of it.
+    if [[ -n "$_key_acct" ]]; then
+      cmd="$cmd -c model_provider=amuxkey -c 'model_providers.amuxkey={name=\"OpenAI API key (amux)\",base_url=\"https://api.openai.com/v1\",env_key=\"OPENAI_API_KEY\",wire_api=\"responses\",requires_openai_auth=false}'"
+    fi
     if [[ -f "$HOME/.codex/amux-default.config.toml" && "$cmd" != *"--dangerously-bypass-approvals-and-sandbox"* && "$cmd" != *" -p "* && "$cmd" != *" --profile "* ]]; then
       cmd="$cmd -p amux-default"
     fi
@@ -2525,6 +2756,16 @@ PYEOF
     else
       shell_setup="unset OPENCODE_PARTNERS; "
     fi
+  fi
+  # API key for codex / gemini / opencode (2026-11-28): exported by the pane's shell from
+  # the key file; for opencode, under the provider of the model pinned above.
+  if [[ -n "$_key_acct" ]]; then
+    local _kpid=""
+    if [[ "$provider" == opencode ]]; then
+      _kpid="${cmd#opencode -m }"; _kpid="${_kpid%% *}"; _kpid="${_kpid#\'}"; _kpid="${_kpid%%/*}"
+    fi
+    shell_setup="${shell_setup}$(key_shell_setup "$provider" "$_key_acct" "$_kpid")"
+    echo "  ${DIM}API key: $_key_acct (billed per token to that key, not a subscription)${RESET}"
   fi
   if [[ "$provider" == "claude" ]]; then
     shell_setup="unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; "
@@ -3114,6 +3355,10 @@ for line in open(envf):
 raw_dir = cfg.get("CC_DIR", "")
 prov = cfg.get("CC_PROVIDER") or "claude"
 acct = (cfg.get("CC_ACCOUNT") or "personal") if prov in ("claude", "iterm2") else ""
+# codex / gemini / opencode (2026-11-28): the API key name, or "" for the agent's own login
+if prov in ("codex", "gemini", "opencode"):
+    _k = cfg.get("CC_ACCOUNT") or ""
+    acct = _k if re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", _k) and _k not in ("personal", "team", "team2") else ""
 obj = {"name": name, "dir": os.path.realpath(os.path.expanduser(raw_dir)) if raw_dir else "",
        "desc": cfg.get("CC_DESC", ""), "pinned": cfg.get("CC_PINNED", "") == "1",
        "tags": [t.strip() for t in cfg.get("CC_TAGS", "").split(",") if t.strip()],
@@ -3130,6 +3375,9 @@ _info_one() {  # $1 name, $2 1 = one tab-separated line, 2 = JSON
     _ls_read_env "$CC_SESSIONS/$name.env"
     _st=$(session_state "$name" 2>/dev/null) || true
     provider_uses_account "$_E_PROVIDER" && _an=$(stored_account "$CC_SESSIONS/$name.env" "")
+    if provider_takes_key "$_E_PROVIDER"; then
+      _an=$(stored_account "$CC_SESSIONS/$name.env" ""); is_api_account "$_an" || _an=""
+    fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "${_st:-stopped}" "$_E_PROVIDER" "$_an" "$_E_DIR" "$_E_FLAGS"
     return 0
   fi
@@ -3147,6 +3395,10 @@ _info_one() {  # $1 name, $2 1 = one tab-separated line, 2 = JSON
     _an=$(stored_account "$CC_SESSIONS/$name.env" "")
     [[ -n "$_an" ]] || { _an=personal; _note="  (not stored; a start follows the launching terminal)"; }
     echo "  account:  $_an ($(account_badge "$_an"))$_note"
+  elif provider_takes_key "$_prov"; then
+    local _kn
+    _kn=$(stored_account "$CC_SESSIONS/$name.env" ""); is_api_account "$_kn" || _kn=""
+    if [[ -n "$_kn" ]]; then echo "  account:  $_kn (A, an API key)"; else echo "  account:  its own login"; fi
   fi
   case "$(session_state "$name" 2>/dev/null)" in
     agent) echo "  status: ${GREEN}running${RESET}" ;;
@@ -4403,8 +4655,8 @@ ${BOLD}Accounts — which Claude subscription a claude session bills to (2026-09
     ${BOLD}team     (T)${RESET}  ~/.config/claude-code/env.team   e.g. a Team/Enterprise seat
     ${BOLD}team2    (X)${RESET}  ~/.config/claude-code/env.team2  e.g. a second org or seat
   All three are optional; set them up with ${BOLD}claude setup-token${RESET} (docs/accounts.md).
-  Only claude and iterm2 sessions have an account; for codex/gemini/opencode/agy
-  ${BOLD}--account${RESET} is accepted and ignored (never stored, never shown).
+  Only claude and iterm2 sessions have a subscription account. codex, gemini and
+  opencode take an API key instead (below); for agy ${BOLD}--account${RESET} is ignored.
   Every session stores its account (CC_ACCOUNT in ~/.amux/sessions/<name>.env)
   and sources the matching token file each time it starts. Precedence:
     1. one launch only     amux start <name> ${BOLD}--account team${RESET}      (stored value untouched)
@@ -4434,6 +4686,19 @@ ${BOLD}Accounts — which Claude subscription a claude session bills to (2026-09
   exports ANTHROPIC_API_KEY from that file (never on a command line) and drops the
   subscription token. The badge is ${BOLD}A${RESET}. Claude Code may ask once, in the pane, to
   approve a new key.
+  ${BOLD}API keys for codex, gemini and opencode${RESET} (2026-11-28): the same key files and the
+  same flag; without it each agent keeps its own login. The key never reaches a command line.
+    amux exec <name> --provider codex ${BOLD}--account <openai key>${RESET}
+        an OpenAI key, through a key-only provider (the ChatGPT login is not used)
+    amux exec <name> --provider gemini ${BOLD}--account <gemini key>${RESET}
+        a Gemini API key (GEMINI_API_KEY), with the auth type forced to the key
+    amux exec <name> --provider opencode ${BOLD}--account <key> --model <provider>/<model>${RESET}
+        the key of the provider the model names (anthropic, openai, google, openrouter,
+        deepinfra, ...); OpenCode sees only that key, never a stored login. The model must
+        be named: ${BOLD}opencode models anthropic${RESET} lists the Anthropic ones.
+    amux account <name> <key> | none     change it later (none = the agent's own login)
+  amux refuses a key of the wrong kind by name (an Anthropic key for codex, say). The
+  badge is ${BOLD}A${RESET} (A:cx: / A:gm: / A:oc:). P / T / X stay Claude's.
 EOF
     ;;
     access) cat <<EOF

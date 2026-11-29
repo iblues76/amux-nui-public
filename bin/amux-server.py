@@ -6913,7 +6913,7 @@ def list_sessions() -> list:
             "flags": cfg.get("CC_FLAGS", ""),
             "creator": cfg.get("CC_CREATOR", ""),
             "provider": cfg.get("CC_PROVIDER", "claude"),
-            "account": _session_account(cfg),
+            "account": _listed_account(cfg),
             "running": running,
             "state": state,
             "status": status,
@@ -6949,7 +6949,7 @@ def get_session_info(name: str) -> dict | None:
         "tags": [t.strip() for t in cfg.get("CC_TAGS", "").split(",") if t.strip()],
         "flags": cfg.get("CC_FLAGS", ""),
         "provider": cfg.get("CC_PROVIDER", "claude"),
-        "account": _session_account(cfg),
+        "account": _listed_account(cfg),
         "running": is_running(name),
         "state": _session_state(name),
         "raw": f.read_text(),
@@ -7026,8 +7026,11 @@ def _session_reregister(name: str, env_file: Path, body: dict, given_dir: str) -
     if provider not in _SESSION_PROVIDERS:
         return {"error": f"unknown provider '{provider}' (valid: " + " ".join(_SESSION_PROVIDERS) + ")"}, 400
     account = normalize_account(str(body.get("account") or ""))
-    if account and not _account_known(account):
+    if account and account != "none" and not _account_known(account):
         return {"error": f"unknown account '{account}' (valid: {_ACCOUNTS_HELP} with its key file on that machine)"}, 400
+    _kerr = _key_account_error(provider, account)
+    if _kerr:
+        return {"error": _kerr}, 400
     flags, err = _stored_flags_from_body(body.get("flags"))
     if err:
         return {"error": err}, 400
@@ -7049,6 +7052,14 @@ def _session_reregister(name: str, env_file: Path, body: dict, given_dir: str) -
     cfg["CC_FLAGS"] = " ".join([f for f in [flags] if f] + markers)
     if provider in _ACCOUNT_PROVIDERS:
         cfg["CC_ACCOUNT"] = account or (cfg.get("CC_ACCOUNT") or "").strip() or "personal"
+    elif provider in _KEY_PROVIDERS:
+        # an API key, kept while the session runs a key-taking agent; none = own login
+        _keep = (cfg.get("CC_ACCOUNT") or "").strip() if old_provider in _KEY_PROVIDERS else ""
+        _k = account or _keep
+        if _k and _k != "none" and _is_api_account(_k):
+            cfg["CC_ACCOUNT"] = _k
+        else:
+            cfg.pop("CC_ACCOUNT", None)
     else:
         cfg.pop("CC_ACCOUNT", None)
     if provider != "iterm2":
@@ -7903,6 +7914,42 @@ def _api_key_file(a: str) -> Path:
     return _API_KEY_DIRS[0] / f"{a}.key"
 
 
+# codex, gemini and opencode run on a named API key too (2026-11-28; the twin of
+# provider_takes_key in bin/amux). They have no subscription accounts: without a key each
+# keeps its own login. "none" (one launch or stored change) = that own login.
+_KEY_PROVIDERS = ("codex", "gemini", "opencode")
+
+
+def _start_key_account(cfg: dict, provider_override: str = "", account_override: str = "") -> str:
+    """The API key a codex/gemini/opencode start runs on, or '' (own login / not such a
+    provider). One-shot override > the stored key, which counts only while the STORED
+    provider takes a key (a Claude session's key is not handed to start --provider codex)."""
+    stored_prov = (cfg.get("CC_PROVIDER", "claude") or "claude").strip().lower()
+    prov = (provider_override or stored_prov).strip().lower()
+    if prov not in _KEY_PROVIDERS:
+        return ""
+    if account_override:
+        a = normalize_account(account_override)
+        return a if a != "none" and _is_api_account(a) else ""
+    a = (cfg.get("CC_ACCOUNT", "") or "").strip()
+    return a if stored_prov in _KEY_PROVIDERS and _is_api_account(a) else ""
+
+
+def _key_account_error(provider: str, account: str) -> str:
+    """'' when `account` fits `provider`; else the reason. Claude sessions take P/T/X or a
+    key, codex/gemini/opencode only a key (or none), the rest nothing."""
+    if not account:
+        return ""
+    if provider in _KEY_PROVIDERS:
+        if account == "none" or _is_api_account(account):
+            return ""
+        return (f"{provider} runs on its own login or on an API key: account takes an API key "
+                f"name here (or none), not '{account}' (P / T / X are Claude subscriptions)")
+    if account == "none":
+        return "account none is for codex, gemini and opencode sessions"
+    return ""
+
+
 def _account_known(a: str) -> bool:
     """A subscription (personal/team/team2) or an API key name whose key file exists here."""
     return a in _SESSION_ACCOUNTS or (_is_api_account(a) and _api_key_file(a).is_file())
@@ -7924,6 +7971,16 @@ def _session_account(cfg: dict) -> str:
     # meant a session ran on the wrong account while every log line and badge still
     # looked correct -- the same invisible failure as the profile-ordering bug.
     return a
+
+
+def _listed_account(cfg: dict) -> str:
+    """What listings show as a session's account: the Claude account, or for codex /
+    gemini / opencode the API key it runs on ('' = its own login). 2026-11-28."""
+    provider = (cfg.get("CC_PROVIDER", "claude") or "claude").strip().lower()
+    if provider in _KEY_PROVIDERS:
+        a = (cfg.get("CC_ACCOUNT", "") or "").strip()
+        return a if _is_api_account(a) else ""
+    return _session_account(cfg)
 
 
 def _account_badge(account: str) -> str:
@@ -8901,10 +8958,15 @@ def start_session(name: str, extra_flags: str = "", _skip_conv_id: bool = False,
         # SANDBOX (2026-11-21): --net-sandbox / --full-sandbox, stored or one-shot, are
         # applied by the bash CLI (amux-sandbox builds each agent's own controls), so the
         # server hands the whole launch over instead of keeping a second copy of that logic.
-        if _SANDBOX_RE.search(cfg.get("CC_FLAGS", "")) or _SANDBOX_RE.search(extra_flags or ""):
+        # API KEY for codex / gemini / opencode (2026-11-28): the same hand-over -- the CLI
+        # checks the key's kind and wires it into each agent (key_shell_setup in bin/amux).
+        _sandboxed = bool(_SANDBOX_RE.search(cfg.get("CC_FLAGS", "")) or _SANDBOX_RE.search(extra_flags or ""))
+        _keyed = _start_key_account(cfg, provider_override, account_override)
+        if _sandboxed or _keyed:
+            what = "sandboxed" if _sandboxed else f"on the API key {_keyed}"
             cli = _amux_cli()
             if not cli:
-                return False, "sandboxed session, but the amux CLI was not found to launch it"
+                return False, f"{what} session, but the amux CLI was not found to launch it"
             argv = [cli, "start", name, "--no-attach"]
             if fresh:
                 argv.append("--fresh")
@@ -8922,9 +8984,9 @@ def start_session(name: str, extra_flags: str = "", _skip_conv_id: bool = False,
                                env={**os.environ, "AMUX_NO_ATTACH": "1"})
             out = re.sub(r"\x1b\[[0-9;]*m", "", (r.stdout or "") + (r.stderr or "")).strip()
             if r.returncode != 0 or not is_running(name):
-                return False, (out.splitlines()[-1] if out else "sandboxed start failed")
-            print(f"[start] {name}: sandboxed launch via the CLI")
-            return True, "started (sandboxed)"
+                return False, (out.splitlines()[-1] if out else f"{what} start failed")
+            print(f"[start] {name}: {what} launch via the CLI")
+            return True, f"started ({what})"
         work_dir = str(Path(cfg.get("CC_DIR", str(Path.home()))).expanduser().resolve())
         # Stamp this session's commits with its name (durable git trailer).
         _install_amux_commit_hook(work_dir)
@@ -39851,9 +39913,12 @@ class CCHandler(BaseHTTPRequestHandler):
             # --account personal|team|team2` (P/T/X accepted). Stored for claude/iterm2
             # sessions only; accepted-and-ignored for the other providers.
             account = normalize_account(body.get("account", ""))
-            if account and not _account_known(account):
+            if account and account != "none" and not _account_known(account):
                 return self._json({"error": f"unknown account '{account}' (valid: {_ACCOUNTS_HELP} "
                                    "with its key file on that machine)"}, 400)
+            _kerr = _key_account_error(provider, account)
+            if _kerr:
+                return self._json({"error": _kerr}, 400)
             # account_default (2026-11-27): the account the CALLER's terminal runs, sent by
             # amux -H exec/register when no --account is given, so a new session follows
             # the account in use, as the local `amux exec` does. Unlike "account" it is
@@ -39869,6 +39934,8 @@ class CCHandler(BaseHTTPRequestHandler):
                         _acct_note = f"the {_dflt} account is not on this machine, so the session runs on personal"
             if provider in _ACCOUNT_PROVIDERS:
                 cfg["CC_ACCOUNT"] = account or "personal"
+            elif provider in _KEY_PROVIDERS and account and account != "none":
+                cfg["CC_ACCOUNT"] = account   # an API key (checked above)
             # full_access (2026-08-18): the REST mirror of `amux exec <name>
             # --full-access` — persist the provider's own no-sandbox spelling
             # into CC_FLAGS at creation. One request, no toggle: a toggle would
@@ -42353,7 +42420,7 @@ p{{color:#888;margin:12px 0 28px;font-size:0.9rem;line-height:1.5}}
                         return self._json({"ok": False, "error": f"unknown provider '{provider_override}' (valid: " + " ".join(_SESSION_PROVIDERS) + ")"}, 400)
                     if account_override:
                         account_override = normalize_account(account_override)
-                        if not _account_known(account_override):
+                        if account_override != "none" and not _account_known(account_override):
                             return self._json({"ok": False, "error": f"unknown account '{account_override}' (valid: {_ACCOUNTS_HELP} with its key file on that machine)"}, 400)
                     # Re-join the kept tokens shell-safely (tokens cannot contain
                     # quotes/backslashes — the charset checks above rejected them).
@@ -42702,11 +42769,44 @@ p{{color:#888;margin:12px 0 28px;font-size:0.9rem;line-height:1.5}}
                     if not isinstance(body["account"], str):
                         return self._json({"error": "account must be a string"}, 400)
                     account_val = normalize_account(body["account"])
-                    if not _account_known(account_val):
+                    if account_val != "none" and not _account_known(account_val):
                         return self._json({"error": f"account must be one of: {_ACCOUNTS_HELP} (with its key file on that machine)"}, 400)
                     cur_provider = (cfg.get("CC_PROVIDER", "claude") or "claude").strip().lower()
+                    if cur_provider in _KEY_PROVIDERS:
+                        # codex / gemini / opencode (2026-11-28): an API key, or none = the
+                        # agent's own login. Twin of `amux account` on the CLI.
+                        _kerr = _key_account_error(cur_provider, account_val)
+                        if _kerr:
+                            return self._json({"error": _kerr}, 400)
+                        _old = (cfg.get("CC_ACCOUNT", "") or "").strip()
+                        _old = _old if _is_api_account(_old) else ""
+                        _new = "" if account_val == "none" else account_val
+                        _shown = f"the API key {_new}" if _new else "its own login"
+                        if _new == _old:
+                            return self._json({"ok": True, "message": f"already on {_shown}"})
+                        was_running = is_running(name)
+                        if _new:
+                            cfg["CC_ACCOUNT"] = _new
+                        else:
+                            cfg.pop("CC_ACCOUNT", None)
+                        _write_env(env_file, cfg)
+                        slog(f"[account] {name}: {_old or 'own login'} -> {_new or 'own login'} ({cur_provider})")
+                        restarted = False
+                        if was_running:
+                            try:
+                                _stop_session_for_restart(name, cur_provider)
+                                ok_r, _ = start_session(name)
+                                restarted = bool(ok_r)
+                            except Exception:
+                                pass
+                        tail = ("; session restarted on it" if restarted else
+                                "; the session could not be restarted, start it again to use it" if was_running else
+                                "; takes effect on next start")
+                        return self._json({"ok": True, "message": f"now on {_shown}{tail}"})
+                    if account_val == "none":
+                        return self._json({"error": "account none is for codex, gemini and opencode sessions"}, 400)
                     if cur_provider not in _ACCOUNT_PROVIDERS:
-                        return self._json({"error": f"session runs {cur_provider}; only claude/iterm2 sessions have a Claude account"}, 400)
+                        return self._json({"error": f"session runs {cur_provider}, which has no account or API key in amux"}, 400)
                     old_account = _session_account(cfg)
                     if account_val == old_account:
                         return self._json({"ok": True, "message": f"account already set to {account_val}"})

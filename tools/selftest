@@ -29,6 +29,11 @@
 #       three marks, one stop (ask, wait, end; --now), the same-user rule on macOS
 #   7h. amux offload hands over to the offload tool; amux info --dir / --porcelain
 #   7i. --partners: an opencode session gets OPENCODE_PARTNERS=1 only when asked for
+#   7j. opencode on a DeepInfra model only when it is named, checked against its list
+#   7k. messages say what you typed (amux -H, amux up, amux -A)
+#   7l. the bundled helpers answer -h
+#   7m. API keys for codex, gemini and opencode: --account <key name>, refusals by
+#       name, amux account, the A badge, and the same rules in the server
 #   8. the audit catches a planted secret
 #
 # Usage:
@@ -1341,6 +1346,101 @@ o=$(env -i PATH=/usr/bin:/bin HOME="$SANDBOX" CLAUDE_ACCOUNT=labkey ANTHROPIC_AP
 [ "$o" = A ] && ok "claude-account --badge: A for an API key account" || bad "claude-account badge" "$o"
 o=$(PATH="$REPO/bin:$PATH" A offload -h 2>&1 | head -3); has "offload" "$o" && ! has "not installed" "$o" \
   && ok "amux offload -h reaches the bundled offload" || bad "amux offload -h" "$o"
+
+# ── 7m. API keys for codex, gemini and opencode (--account <key name>) ───────
+sect "7m. API keys for codex, gemini and opencode: --account <key name>"
+mkdir -p "$E/d7m" "$HOME/.config/claude-code/api" "$HOME/.config/opencode"
+_kd="$HOME/.config/claude-code/api"
+# made-up test strings, built at run time so no key-shaped literal sits in this file
+_oai=$(printf 'sk-%s-%s' proj madeuptestvalue0123456789abc)
+_gem=$(printf 'AI%s%s' za MadeUpTestValue0123456789abcdefgh)
+_ant=$(printf 'sk-%s-%s' ant madeuptestvalue0123456789x)
+( umask 077; printf '%s\n' "$_oai" > "$_kd/oaikey.key"; printf '%s\n' "$_gem" > "$_kd/gemkey.key"; printf '%s\n' "$_ant" > "$_kd/antkey.key" )
+_ocfg="$HOME/.config/opencode/opencode.json"; _ocfg_made=0
+if [ ! -e "$_ocfg" ] && [ ! -e "$HOME/.config/opencode/opencode.jsonc" ]; then
+  printf '%s\n' '{"provider": {"lab": {"options": {"baseURL": "http://127.0.0.1:11434/v1"}, "models": {"m1": {}}}}}' > "$_ocfg"; _ocfg_made=1
+fi
+printf '#!/bin/sh\nexit 0\n' > "$E/mock/codex"; printf '#!/bin/sh\nexit 0\n' > "$E/mock/gemini"
+# a stand-in opencode: like OpenCode, it lists a cloud provider's models only when it
+# has a credential for that provider
+cat > "$E/mock/opencode" <<'SH'
+#!/bin/sh
+case "${1:-}" in
+  session) echo "[]" ;;
+  models) [ "${2:-}" = anthropic ] && case "${OPENCODE_AUTH_CONTENT:-}" in *'"anthropic"'*) echo anthropic/m1 ;; esac ;;
+esac
+exit 0
+SH
+cat > "$E/mock/tmux" <<'SH'
+#!/bin/sh
+case "${1:-}" in
+  new-session) for a in "$@"; do last="$a"; done; printf '%s\n' "$last" > "$AMUX_T7M_LOG" ;;
+  has-session|list-sessions|list-panes|respawn-pane) exit 1 ;;
+  display-message) echo 0 ;;
+esac
+exit 0
+SH
+chmod +x "$E/mock/codex" "$E/mock/gemini" "$E/mock/opencode" "$E/mock/tmux"
+export AMUX_T7M_LOG="$E/t7m.cmd"
+launched() { cat "$AMUX_T7M_LOG" 2>/dev/null; : > "$AMUX_T7M_LOG"; }
+nokey() { ! has "$_oai" "$1" && ! has "$_gem" "$1" && ! has "$_ant" "$1"; }
+o=$(A exec kc1 --provider codex --account oaikey --dir "$E/d7m" --no-attach); c=$(launched)
+has 'export OPENAI_API_KEY="$(<' "$c" && has "oaikey.key" "$c" && has "model_provider=amuxkey" "$c" && has "requires_openai_auth=false" "$c" && nokey "$c$o" \
+  && ok "codex on an OpenAI key: OPENAI_API_KEY read from the key file by the pane's shell, a key-only provider, no key value on the command line" || bad "codex on a key" "$o / $c"
+has "A:cx:kc1" "$(A ls)" && ok "amux ls marks it A:cx:" || bad "codex A badge" "$(A ls)"
+has "oaikey (A, an API key)" "$(A info kc1)" && ok "amux info: oaikey (A, an API key)" || bad "codex info" "$(A info kc1)"
+o=$(A exec kc2 --provider codex --account antkey --dir "$E/d7m" --no-attach); c=$(launched)
+[ -z "$c" ] && has "codex runs on an OpenAI API key; 'antkey' is an anthropic key" "$o" \
+  && ok "an Anthropic key for codex is refused by name, nothing started" || bad "codex wrong kind" "$o / $c"
+o=$(A exec kc3 --provider codex --account team --dir "$E/d7m" --no-attach); c=$(launched)
+[ -z "$c" ] && [ ! -e "$S/kc3.env" ] && has "takes an API key name here" "$o" \
+  && ok "--account team for codex is refused: P / T / X stay Claude's" || bad "codex team" "$o / $c"
+o=$(A exec kc4 --provider codex --dir "$E/d7m" --no-attach); c=$(launched)
+has "codex" "$c" && ! has "OPENAI_API_KEY" "$c" && ! has "amuxkey" "$c" && has "its own login" "$(A info kc4)" \
+  && ok "no --account: codex keeps its own login" || bad "codex own login" "$o / $c"
+o=$(A account kc4 oaikey); has "now the API key oaikey" "$o" && has "oaikey (A, an API key)" "$(A info kc4)" \
+  && ok "amux account <name> <key> stores the key" || bad "amux account set" "$o"
+o=$(A start kc4 --account none --no-attach); c=$(launched)
+! has "OPENAI_API_KEY" "$c" && has "oaikey" "$(A info kc4)" \
+  && ok "start --account none: one launch on its own login, the stored key stays" || bad "one-shot none" "$o / $c"
+o=$(A account kc4 none); has "now its own login" "$o" && has "its own login" "$(A info kc4)" \
+  && ok "amux account <name> none: back to its own login" || bad "amux account none" "$o"
+o=$(A exec kg1 --provider gemini --account gemkey --dir "$E/d7m" --no-attach); c=$(launched)
+_gs=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["security"]["auth"]["selectedType"])' "$CC_HOME/gemini-apikey-system-settings.json" 2>&1)
+has 'export GEMINI_API_KEY="$(<' "$c" && has "GEMINI_CLI_SYSTEM_SETTINGS_PATH=" "$c" && [ "$_gs" = gemini-api-key ] && nokey "$c$o" \
+  && ok "gemini on a Gemini key: GEMINI_API_KEY, and a system-settings file forces the key auth" || bad "gemini on a key" "$o / $c / $_gs"
+o=$(A exec kg2 --provider gemini --account oaikey --dir "$E/d7m" --no-attach); c=$(launched)
+[ -z "$c" ] && has "gemini runs on a Gemini API key" "$o" && ok "an OpenAI key for gemini is refused by name" || bad "gemini wrong kind" "$o / $c"
+o=$(A exec ko1 --provider opencode --account antkey --model anthropic/m1 --dir "$E/d7m" --no-attach); c=$(launched)
+has "opencode -m anthropic/m1" "$c" && has 'OPENCODE_AUTH_CONTENT="{' "$c" && has "antkey.key" "$c" && has "paid by the API key antkey" "$o" && nokey "$c$o" \
+  && ok "opencode on an Anthropic key: OpenCode gets only that key; the model is checked against its list, read with the key" || bad "opencode on a key" "$o / $c"
+has "A:oc:ko1" "$(A ls)" && ok "amux ls marks it A:oc:" || bad "opencode A badge" "$(A ls)"
+o=$(A exec ko2 --provider opencode --account antkey --dir "$E/d7m" --no-attach); c=$(launched)
+[ -z "$c" ] && has "needs its model named" "$o" && ok "a key without a named model is refused" || bad "opencode no model" "$o / $c"
+o=$(A exec ko3 --provider opencode --account antkey --model anthropic/no-such --dir "$E/d7m" --no-attach); c=$(launched)
+[ -z "$c" ] && has "not in OpenCode's anthropic list" "$o" && ok "a model OpenCode does not list is refused" || bad "opencode unlisted" "$o / $c"
+# the server keeps the same rules in its own paths
+o=$(python3 - bin/amux-server.py <<'PYT' 2>&1
+import re, sys
+from pathlib import Path
+src = open(sys.argv[1], encoding="utf-8").read()
+ns = {"re": re, "Path": Path}
+exec(src[src.index("_SESSION_ACCOUNTS = ("):src.index("def _account_known(")], ns)
+e, s = ns["_key_account_error"], ns["_start_key_account"]
+print([e("codex", "oaikey") == "", e("gemini", "none") == "", "takes an API key" in e("opencode", "team"),
+       e("claude", "none") != "", s({"CC_PROVIDER": "codex", "CC_ACCOUNT": "oaikey"}),
+       s({"CC_PROVIDER": "claude", "CC_ACCOUNT": "antkey"}, "codex"),
+       s({"CC_PROVIDER": "codex", "CC_ACCOUNT": "oaikey"}, "", "none")])
+PYT
+)
+has "[True, True, True, True, 'oaikey', '', '']" "$o" \
+  && ok "the server takes the same keys and refuses the same names; a Claude key is not handed to codex" || bad "server key rules" "$o"
+n=$(grep -c 'if _sandboxed or _keyed:' bin/amux-server.py)
+[ "$n" = 1 ] && ok "the server hands a keyed start to the amux CLI, as it does a sandboxed one" || bad "server hand-over" "$n"
+rm -f "$E/mock/tmux" "$E/mock/opencode" "$E/mock/codex" "$E/mock/gemini" "$AMUX_T7M_LOG"; unset AMUX_T7M_LOG
+[ "$_ocfg_made" = 1 ] && rm -f "$_ocfg"
+for n in kc1 kc2 kc4 kg1 kg2 ko1 ko2 ko3; do A rm $n >/dev/null; done
+rm -f "$_kd/oaikey.key" "$_kd/gemkey.key" "$_kd/antkey.key"
 
 # ── 8. the audit actually catches things ─────────────────────────────────────
 sect "8. Audit catches planted secrets"
