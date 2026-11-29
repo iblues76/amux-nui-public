@@ -2,6 +2,10 @@
 
 What changed in each release of amux-nui-public, newest first. From 0.3.0 on, every release is a git tag (`v0.3.1`) and a tarball on the [download page](https://amux.nuilab.org/download/).
 
+## 0.8.1 — 2026-11-28
+
+One version number from now on: the release and the amux it bundles share it, starting here. Until 0.7.9 the two were counted apart (0.7.9 bundled amux 0.9.25), so amux's own number moves back from 0.9.25 to 0.8.1. `amux version` prints the one number. Nothing else changed since 0.7.9.
+
 ## 0.7.9 — 2026-11-28
 
 This release bundles amux 0.9.25. Update the server on a machine you drive with `amux -H` to start keyed sessions there.

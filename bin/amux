@@ -8,8 +8,10 @@
 
 set -euo pipefail
 
-CC_VERSION="0.9.25"
-CC_RELEASE="0.7.9"   # this repository's release: the VERSION file (tools/selftest checks they agree)
+# The one version number: amux and this repository's release (VERSION, README and
+# CHANGELOG say the same; tools/selftest checks). amux-doctor and tools/selftest read the
+# next line with sed: keep it exactly CC_VERSION="X.Y.Z", with nothing after it.
+CC_VERSION="0.8.1"
 _RESUME_TARGET=""
 _RESUME_SKIPPED=""
 
@@ -2936,7 +2938,7 @@ cmd_origin() {
   local f="$CC_HOME/origins/$name" host="" user="" lane="" term="" at="" k v
   if [[ ! -f "$f" ]]; then
     if [[ $want == host ]]; then echo unknown
-    else printf 'session=%s\norigin=unknown   (no attach recorded yet; written on every attach since amux v0.9.14)\n' "$name"
+    else printf 'session=%s\norigin=unknown   (no attach recorded yet; it is written on every attach)\n' "$name"
     fi
     return 1
   fi
@@ -4430,7 +4432,7 @@ HELP_TOPICS="providers accounts access flags pick remote examples"
 
 cmd_help() {
   cat <<EOF
-${BOLD}amux${RESET} — phone-friendly Claude Code session manager ${DIM}v${CC_VERSION} · amux-nui-public ${CC_RELEASE}${RESET}
+${BOLD}amux${RESET} — phone-friendly Claude Code session manager ${DIM}v${CC_VERSION} · amux-nui-public${RESET}
 
 ${BOLD}Key commands:${RESET}
   amux                           Interactive dashboard (phone-friendly)
@@ -5466,8 +5468,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
         all)  cmd_help_all ;;
         *)    cmd_help_topic "$1" || cmd_subhelp "$1" || { echo "${RED}error:${RESET} no help for '$1' — topics: $HELP_TOPICS all; commands: amux help" >&2; exit 2; } ;;
       esac ;;
-    version|--version|-v) echo "amux v${CC_VERSION}"
-                          echo "amux-nui-public release ${CC_RELEASE}" ;;
+    version|--version|-v) echo "amux v${CC_VERSION}" ;;
     # for amux-remote (exec/register through -H store the same agent flags): two lines
     __agent-flags)    printf '%s\n%s\n' "$AMUX_AGENT_VALUE_FLAGS" "$AMUX_AGENT_BOOL_FLAGS" ;;
     "")               cmd_dashboard ;;

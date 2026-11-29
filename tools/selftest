@@ -546,11 +546,11 @@ want=$(sed -n 's/^CC_VERSION="\(.*\)"$/\1/p' bin/amux | head -1)
 o=$(out_of "$BINDIR/amux" --version)
 if has "amux v$want" "$o"; then ok "installed amux reports v$want"; else bad "amux --version" "$o"; fi
 rel=$(tr -d ' \n' < VERSION)
-if has "amux-nui-public release $rel" "$o" && has "**Version $rel**" "$(sed -n '1,12p' README.md)" \
+if [ "$rel" = "$want" ] && has "**Version $rel**" "$(sed -n '1,12p' README.md)" \
    && has "## $rel " "$(sed -n '1,8p' CHANGELOG.md)"; then
-  ok "amux version, VERSION, README and CHANGELOG agree on release $rel"
+  ok "one number: amux version, VERSION, README and CHANGELOG all say $rel"
 else
-  bad "release number differs between amux version, VERSION, README or CHANGELOG" "$o"
+  bad "the version differs: amux says $want, VERSION says $rel, or README / CHANGELOG disagree" "$o"
 fi
 
 o=$(out_of "$BINDIR/amux" --help)
