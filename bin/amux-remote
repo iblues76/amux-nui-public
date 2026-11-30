@@ -171,8 +171,27 @@ die() { echo "${RED}error:${RESET} $*" >&2; exit 1; }
 #   session '<name>' is not running on <box> (start it: …)  exit 1  (0 for stop: nothing to do)
 # Errors go to stderr; the ✓ lines of a success stay on stdout.
 usage_die() { echo "usage: $*" >&2; exit 2; }
-bad_opt()   { echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: unknown option '$1' (see $ME $BOX_ARG $CMD -h)" >&2; exit 2; }
+# An unknown option names the closest real one (2026-11-30), worked out by amux from the
+# same table its completion uses; nothing is added when amux is not on PATH.
+_dym() { command -v amux >/dev/null 2>&1 || return 0; amux __did-you-mean remote "$CMD" "${1%%=*}" "${@:2}" 2>/dev/null || true; }
+bad_opt()   { echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: unknown option '$1'$(_dym "$1") (see $ME $BOX_ARG $CMD -h)" >&2; exit 2; }
 bad_arg()   { echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: unexpected argument '$1'${2:+ — $2}" >&2; exit 2; }
+# The strict-option error, exit 2, in amux's wording: with a near miss "did you mean X?
+# <not done>."; with none "<not done>. An option meant for the agent itself goes after
+# --: <hint>". $1 = the word, $2 = what was not done, $3 = the hint ("" = none), then
+# candidates besides the command's own options.
+_unknown_opt_r() {
+  local w="$1" nd="$2" hint="$3" s; shift 3
+  s=$(_dym "$w" "$@")
+  if [[ -n "$s" ]]; then
+    echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: unknown option '$w'$s $nd." >&2
+  elif [[ -n "$hint" ]]; then
+    echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: unknown option '$w'. $nd. An option meant for the agent itself goes after --: $hint" >&2
+  else
+    echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: unknown option '$w'. $nd." >&2
+  fi
+  exit 2
+}
 
 # --ssh: run the verb through the box's own `amux` CLI over SSH instead of the
 # REST API. A LAST RESORT, never automatic — amux-remote assumes the dashboard
@@ -612,6 +631,32 @@ for s in (data or []):
 sys.exit(1)' "$1"
 }
 
+# A bare session name (2026-11-30: `amux -H <box> <name>` attaches): the exact name, else
+# that box's amux ls row number, else the unique start of a name. Prints the name; status
+# 1 = nothing matches (then it prints the box's session names, for a "did you mean");
+# 3 = several names start that way, 4 = the box did not answer (both said on stderr).
+_remote_resolve() {
+  local q="$1" body out rc=0
+  body=$(api GET /api/sessions) || return 4
+  out=$(printf '%s' "$body" | python3 -c '
+import json, sys
+q = sys.argv[1]
+try: data = json.load(sys.stdin) or []
+except Exception: sys.exit(2)
+names = sorted({s["name"] for s in data if isinstance(s, dict) and s.get("name")},
+               key=lambda n: (n.upper(), n))        # the row order of ls
+if q in names: print(q); sys.exit(0)
+if q.isdigit() and 1 <= int(q) <= len(names): print(names[int(q) - 1]); sys.exit(0)
+m = [n for n in names if n.startswith(q)]
+if len(m) == 1: print(m[0]); sys.exit(0)
+print(" ".join(m or names)); sys.exit(3 if m else 1)' "$q") || rc=$?
+  case $rc in
+    0) printf '%s' "$out" ;;
+    3) echo "${RED}error:${RESET} ambiguous: '$q' matches $out on $BOX" >&2; return 3 ;;
+    *) printf '%s' "$out"; return 1 ;;
+  esac
+}
+
 # What a session on the box is doing, from its info: agent | shell | stopped |
 # missing, or nothing when the box cannot tell (then the caller goes on as before).
 _remote_state() {
@@ -652,15 +697,20 @@ cmd_start() {
   validate_remote_name "$name"
   # Split amux-level options from one-shot launch flags. --no-attach and the
   # attach-lane flags (--cc/--plain/--mosh) are OURS, never forwarded to the server.
-  local no_attach=0 attach_flags=() fwd=() _a _color_next=0
+  local no_attach=0 attach_flags=() fwd=() verb=() _a _color_next=0 _dd=0
   for _a in "$@"; do
+    # after --: the agent's own words for this launch, sent on as typed, unchecked
+    if (( _dd )); then verb+=("$_a"); continue; fi
     if (( _color_next )); then attach_flags+=("$_a"); _color_next=0; continue; fi
     case "$_a" in
+      --) _dd=1; continue ;;
       # --detach is the local start's other spelling: it used to reach the agent's argv
       --no-attach|--detach)  no_attach=1; continue ;;
       --cc|--plain|--mosh) attach_flags+=("$_a"); continue ;;
       --color)      attach_flags+=("$_a"); _color_next=1; continue ;;   # painted at attach
       --color=*)    attach_flags+=("$_a"); continue ;;
+      --default|--noprompt)
+        die "$_a is an exec/register option (it fills in a session's options): $ME $BOX_ARG exec $name --default …" ;;
     esac
     # exec/register-only options must not ride a start (2026-07-30: `start …
     # --dir …` reached claude's argv → `error: unknown option '--dir'`).
@@ -674,7 +724,8 @@ cmd_start() {
     esac
     fwd+=("$_a")
   done
-  set -- ${fwd[@]+"${fwd[@]}"}
+  _check_start_words ${fwd[@]+"${fwd[@]}"}
+  set -- ${fwd[@]+"${fwd[@]}"} ${verb[@]+"${verb[@]}"}
   local resp
   if [[ $# -gt 0 ]]; then
     local payload
@@ -816,8 +867,10 @@ cmd_dir() {
 #   POST  /api/sessions  {name, …, flags: "<agent flags to store>", update: true}
 # An older box answers 409 for an existing session and ignores "flags"; both are said.
 
-# The agent flags to store, from this machine's amux (ONE list: parse_claude_flags).
-AGENT_VALUE_FLAGS="" AGENT_BOOL_FLAGS="" _AGENT_FLAGS_LOADED=0
+# The agent flags to store, from this machine's amux (ONE list: parse_claude_flags), and
+# what start takes for one launch besides its own options (resume words, --fresh …).
+# START_ONCE is empty when amux is not on PATH: then nothing is checked here (as before).
+AGENT_VALUE_FLAGS="" AGENT_BOOL_FLAGS="" START_ONCE="" _AGENT_FLAGS_LOADED=0
 _load_agent_flags() {
   (( _AGENT_FLAGS_LOADED )) && return 0
   _AGENT_FLAGS_LOADED=1
@@ -825,6 +878,24 @@ _load_agent_flags() {
   if command -v amux >/dev/null 2>&1; then out=$(amux __agent-flags 2>/dev/null) || out=""; fi
   AGENT_VALUE_FLAGS=$(printf '%s\n' "$out" | sed -n 1p)
   AGENT_BOOL_FLAGS=$(printf '%s\n' "$out" | sed -n 2p)
+  START_ONCE=$(printf '%s\n' "$out" | sed -n 3p)
+}
+# Strict start words (2026-11-30): exit 2 on an option start does not know, naming the
+# closest real one. In: the words to check (start's own options already taken out).
+_check_start_words() {
+  _load_agent_flags
+  [[ -n "$START_ONCE" ]] || return 0
+  # the box's server takes these amux options on a start, as `amux start` does
+  local own_v="--provider --account" own_b="--full-access --yolo --net-sandbox --full-sandbox --autoprompt --partners --no-partners"
+  local w k nv=0
+  for w in "$@"; do
+    if (( nv )); then nv=0; continue; fi
+    [[ $w == -* ]] || continue
+    k=${w%%=*}
+    if [[ " $AGENT_VALUE_FLAGS -m $own_v " == *" $k "* ]]; then [[ $w == *=* ]] || nv=1; continue; fi
+    [[ " $AGENT_BOOL_FLAGS $START_ONCE $own_b " == *" $k "* ]] && continue
+    _unknown_opt_r "$w" "Nothing was started" "$ME $BOX_ARG $CMD <name> … -- $w" $START_ONCE $own_v $own_b --cc --plain --mosh --color
+  done
 }
 
 # cmd_reg <exec|register> <name> [options...]
@@ -832,13 +903,38 @@ cmd_reg() {
   require_config
   local mode="$1"; shift
   local name="${1:-}"; shift || true
-  local usage="$ME $BOX_ARG $mode <name> --provider claude|codex|gemini|opencode|iterm2|agy [--dir <path>] [--model <m>] [--account P|T|X|<api key>] [--full-access | --net-sandbox | --full-sandbox] [--autoprompt] [--partners] [--desc <text>] [--worktree] [agent flags...]"
+  local usage="$ME $BOX_ARG $mode <name> --provider claude|codex|gemini|opencode|iterm2|agy [--dir <path>] [--model <m>] [--account P|T|X|<api key>] [--full-access | --net-sandbox | --full-sandbox] [--autoprompt] [--partners] [--desc <text>] [--worktree] [--default [--noprompt]] [agent flags...]"
   [[ "$mode" == exec ]] && usage="$usage [--no-attach] [--cc|--plain|--mosh] [--color <c>] (--provider required for a new session)"
   [[ -n "$name" && "$name" != -* ]] || usage_die "$usage"
   # a NEW name: the rule `amux register` and the box's server apply (no dots). Until
   # 2026-11-27 `exec my.app` made the server create "my-app", then failed to start "my.app".
   validate_new_name "$name"
   _load_agent_flags
+  # --default (2026-11-30): this machine's amux works it out (one rule, its config files);
+  # the preset's --pwd is left out there, the folder you are in being on this machine.
+  local _def_on=0 _def_ask=1 _def_src=""
+  case " $* " in
+    *" --default"*|*" --noprompt"*)
+      command -v amux >/dev/null 2>&1 || die "--default needs amux on PATH on this machine (it reads the preset from amux's config)"
+      local _tf _rc=0 _w _i=0 _dargs=()
+      _tf=$(mktemp) || die "mktemp failed"
+      amux __default-args "$mode" "$@" > "$_tf" || _rc=$?
+      if (( _rc )); then rm -f "$_tf"; exit "$_rc"; fi
+      while IFS= read -r -d '' _w; do
+        case $_i in
+          0) _def_on=${_w#ON=} ;;
+          1) _def_ask=${_w#ASK=} ;;
+          2) _def_src=${_w#SRC=} ;;
+          *) _dargs+=("$_w") ;;
+        esac
+        _i=$((_i+1))
+      done < "$_tf"
+      rm -f "$_tf"
+      set -- ${_dargs[@]+"${_dargs[@]}"}
+      ;;
+  esac
+  local _def_shown=()
+  (( ! _def_on )) || _def_shown=("$@")
   local dir="" model="" desc="" desc_set=0 provider="" worktree=0 no_attach=0 full_access=0 account="" autoprompt=0 sandbox="" partners=0
   local attach_flags=() stored=() once=() a
   while [[ $# -gt 0 ]]; do
@@ -885,14 +981,30 @@ cmd_reg() {
                    attach_flags+=(--color "$2"); shift ;;
           *)       attach_flags+=("$a") ;;
         esac ;;
+      # After --: the agent's own words for this one launch, as typed (exec only)
+      --)
+        [[ "$mode" == exec ]] || { echo "${RED}error:${RESET} register stores a session's options; the agent's own words belong to one launch: $ME $BOX_ARG exec|start $name … -- <words>" >&2; exit 2; }
+        once+=("$@"); break ;;
       *)
         if [[ " $AGENT_VALUE_FLAGS " == *" $a "* ]]; then
           [[ $# -ge 2 ]] || usage_die "$ME $BOX_ARG $mode <name> $a <value> …"
           stored+=("$a" "$2"); shift 2; continue
         elif [[ " $AGENT_BOOL_FLAGS " == *" $a "* ]]; then
           stored+=("$a")
+        elif [[ "$a" == -* && -n "$START_ONCE" ]]; then
+          # Strict (2026-11-30): start's one-launch words go on with exec; anything
+          # else that looks like an option is refused before the box is asked.
+          if [[ "$mode" == exec && " $START_ONCE " == *" ${a%%=*} "* ]]; then
+            once+=("$a")
+          elif [[ "$mode" == register && " $START_ONCE " == *" ${a%%=*} "* ]]; then
+            echo "${RED}error:${RESET} register does not know '$a' — it stores a session's options; '${a%%=*}' belongs to one launch: $ME $BOX_ARG exec|start $name …" >&2; exit 2
+          elif [[ "$mode" == exec ]]; then
+            _unknown_opt_r "$a" "Nothing was registered or started" "$ME $BOX_ARG exec $name … -- $a" $START_ONCE --pwd
+          else
+            _unknown_opt_r "$a" "Nothing was registered" "" --pwd
+          fi
         elif [[ "$mode" == exec ]]; then
-          once+=("$a")          # this launch only, as the local exec does
+          once+=("$a")          # a prompt: this launch only, as the local exec does
         else
           echo "${RED}error:${RESET} register does not know '$a' — it stores a session's options and the agent flags amux knows; a prompt or a one-launch flag belongs to: $ME $BOX_ARG exec $name … / $ME $BOX_ARG start $name …" >&2; exit 2
         fi ;;
@@ -903,6 +1015,14 @@ cmd_reg() {
     die "--partners applies to the opencode provider only (this session would run $provider)"
   fi
   [[ -z "$dir" ]] || dir=$(_remote_path "$dir" "--dir ")
+  # The --default question, asked by amux (one wording), before the box is asked anything
+  if (( _def_on && _def_ask )); then
+    local _shown _fl
+    _shown=$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' ${_def_shown[@]+"${_def_shown[@]}"}) || _shown="${_def_shown[*]}"
+    if [[ -n "$dir" ]]; then _fl="folder: $dir (on $BOX)"
+    else _fl="folder: as registered on $BOX, or its default for a new session (--dir <path on $BOX> sets it; a --pwd in your defaults works on this machine only)"; fi
+    amux __default-confirm "$_def_src" "$ME $BOX_ARG $mode $name $_shown" "$_fl" || exit $?
+  fi
 
   # No --account on a new claude session: follow the account this terminal runs
   # (CLAUDE_ACCOUNT, as `amux exec` does here). Sent as account_default, which the box
@@ -1644,6 +1764,8 @@ ${BOLD}Commands${RESET} ${DIM}(after the box name)${RESET}
                           ${DIM}--names = the names only, one per line)${RESET}
   ${CYAN}pick${RESET} [--sessionid N]    pick one of the box's sessions and attach ${DIM}(--sessionid N = row N of 'ls -c':${RESET}
                           ${DIM}attach, or start + attach)${RESET}
+  ${CYAN}<name>${RESET} [--cc|--plain|--mosh]  attach to that session, as 'amux <name>' does on this box ${DIM}(the unique${RESET}
+                          ${DIM}start of a name, or its row number in ls, works too)${RESET}
   ${CYAN}attach${RESET} <name> [--cc|--plain|--mosh] [--color <c>]  SSH in + attach (native iTerm2 tabs in -CC mode;
                           ${DIM}--color = this attach's tab color)${RESET}
                           ${DIM}--mosh = plain tmux over mosh: keystrokes echo instantly on a${RESET}
@@ -1655,11 +1777,16 @@ ${BOLD}Commands${RESET} ${DIM}(after the box name)${RESET}
   ${CYAN}send${RESET} <name> <text...>   send text/prompt to a session (+ Enter)
                           ${DIM}send <name> --keys <key>... sends named keys instead: C-c, Enter, Escape,${RESET}
                           ${DIM}Tab, Up/Down, F1-F12, y/n/q … (the box sends named keys only)${RESET}
-  ${CYAN}exec${RESET} <name> --provider <p> [--account P|T|X|<api key>] [--dir <p>] [--model <m>] [--full-access] [--net-sandbox|--full-sandbox] [--autoprompt] [--partners] [--desc <t>] [--worktree] [agent flags...] [--no-attach] [--cc|--plain|--mosh] [--color <c>]
+  ${CYAN}exec${RESET} <name> --provider <p> [--account P|T|X|<api key>] [--dir <p>] [--model <m>] [--full-access] [--net-sandbox|--full-sandbox] [--autoprompt] [--partners] [--desc <t>] [--worktree] [--default [--noprompt]] [agent flags...] [--no-attach] [--cc|--plain|--mosh] [--color <c>] [-- <agent words>]
                           ${DIM}register + start in one step, like the local 'amux exec': the agent flags the${RESET}
                           ${DIM}local amux stores (--model, --effort, --permission-mode, --append-system-prompt, …,${RESET}
-                          ${DIM}--opt=value too) are stored on the box; any other option or word goes to this${RESET}
-                          ${DIM}launch only. On a session that is already registered it registers it again:${RESET}
+                          ${DIM}--opt=value too) are stored on the box; start's one-launch options (--fresh,${RESET}
+                          ${DIM}--continue …) and a prompt go to this launch only. Any other option is refused,${RESET}
+                          ${DIM}with the closest real one named; the agent's own options go after --.${RESET}
+                          ${BOLD}--default${RESET} ${DIM}[--noprompt] = the options CC_DEFAULT_OPTIONS names in THIS machine's${RESET}
+                          ${DIM}amux config (amux defaults show), under the ones typed, without its --pwd${RESET}
+                          ${DIM}(pass --dir <path on the box>); asks "Are you sure?" first unless --noprompt.${RESET}
+                          ${DIM}On a session that is already registered it registers it again:${RESET}
                           ${DIM}what is not given is kept (folder, agent, account, description, pin) and the${RESET}
                           ${DIM}stored agent flags are replaced by the ones given. Attaches when interactive${RESET}
                           ${DIM}(--cc/--plain/--mosh pick the lane; --no-attach/--detach skip it; --color = this${RESET}
@@ -1696,7 +1823,9 @@ ${BOLD}Commands${RESET} ${DIM}(after the box name)${RESET}
                           ${DIM}from a terminal it then ATTACHES (like local 'amux start');${RESET}
                           ${DIM}--no-attach or piped output skips that. --cc/--plain/--mosh route to${RESET}
                           ${DIM}the attach. every provider AUTO-RESUMES its newest conversation${RESET}
-                          ${DIM}for the dir; pass --fresh to cold-start a new one instead${RESET}
+                          ${DIM}for the dir; pass --fresh to cold-start a new one instead.${RESET}
+                          ${DIM}An option start does not know is refused, with the closest one named;${RESET}
+                          ${DIM}the agent's own options go after --: start <name> -- --some-flag${RESET}
   ${CYAN}stop${RESET} [--now] <name>     stop a session: the agent is asked to exit, and the tmux session ends
                           ${DIM}once it has left, or after 15 s; --now (also --force, -f) ends it at once${RESET}
   ${CYAN}rm${RESET} [--force] <name>     remove a session ${DIM}(stops it first; deletes its config/meta/memory file/log${RESET}
@@ -1915,5 +2044,27 @@ case "$cmd" in
   box|resolve)   echo "$BOX" ;;   # the configured name this spelling resolved to (myhost-01 -> myhost)
   url)           require_config; echo "$AMUX_URL" ;;
   ""|help|-h|--help) usage ;;
-  *)             echo "${RED}error:${RESET} unknown command: $cmd (try: $ME help)" >&2; exit 2 ;;
+  *)
+    # `amux -H <box> <name>` attaches, as `amux <name>` does on this box (2026-11-30): the
+    # name, that box's amux ls row number, or the unique start of a name.
+    _names=""
+    if [[ "$cmd" != -* ]]; then
+      require_config
+      _rc=0; _n=$(_remote_resolve "$cmd") || _rc=$?
+      if (( _rc == 0 )); then CMD=attach; cmd_attach "$_n" "$@"; exit $?; fi
+      (( _rc == 1 )) || exit 1        # several names match, or the box did not answer
+      _names=$_n
+    fi
+    _cmds="ls list pick choose attach peek send exec run register reg start stop rm remove del info meta provider account acct model models full-access dir pin rename mv curl box resolve url help"
+    _s=""; command -v amux >/dev/null 2>&1 && _s=$(amux __did-you-mean remote - "$cmd" $_cmds $_names 2>/dev/null || true)
+    if [[ "$cmd" == -* ]]; then
+      echo "${RED}error:${RESET} $ME $BOX_ARG: unknown option '$cmd'$_s (try: $ME help)" >&2
+    else
+      if [[ -n "$_s" ]]; then
+        echo "${RED}error:${RESET} unknown command: $cmd$_s No session on $BOX is called '$cmd' either (try: $ME help; the sessions: $ME $BOX_ARG ls)" >&2
+      else
+        echo "${RED}error:${RESET} unknown command: $cmd — and no session on $BOX is called that (try: $ME help; the sessions: $ME $BOX_ARG ls)" >&2
+      fi
+    fi
+    exit 2 ;;
 esac

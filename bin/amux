@@ -11,7 +11,7 @@ set -euo pipefail
 # The one version number: amux and this repository's release (VERSION, README and
 # CHANGELOG say the same; tools/selftest checks). amux-doctor and tools/selftest read the
 # next line with sed: keep it exactly CC_VERSION="X.Y.Z", with nothing after it.
-CC_VERSION="0.8.1"
+CC_VERSION="0.8.2"
 _RESUME_TARGET=""
 _RESUME_SKIPPED=""
 
@@ -57,8 +57,91 @@ die() { echo "${RED}error:${RESET} $*" >&2; exit 1; }
 #   session '<name>' not found on this box (…)         exit 1  (it did not work)
 #   session '<name>' is not running (start it: …)      exit 1  (0 for stop: nothing to do)
 usage_die() { echo "usage: $*" >&2; exit 2; }
-bad_opt()   { echo "${RED}error:${RESET} $1: unknown option '$2' (see $1 -h)" >&2; exit 2; }
+# An unknown option names the closest real one (2026-11-30: `exec … --pwed` reached the
+# agent). $1 = "amux <command>"; the candidates are that command's options in the
+# completion table, plus any given after the word.
+bad_opt()   {
+  local _v=${1#amux }
+  echo "${RED}error:${RESET} $1: unknown option '$2'$(_did_you_mean "${2%%=*}" $(_verb_options local "${_v%% *}") "${@:3}") (see $1 -h)" >&2; exit 2
+}
 bad_arg()   { echo "${RED}error:${RESET} $1: unexpected argument '$2'${3:+ — $3}" >&2; exit 2; }
+# The closest of the candidate words to a mistyped one: a word it is the start of
+# (--prov → --provider), else the fewest letters changed, two swapped letters counting
+# as one (--pwed → --pwd, exce → exec): up to 1 for short words, 2 for most, 3 for long
+# ones; nothing for a word of one or two letters. Up to three matches, space-separated.
+_suggest() {
+  local w="$1"; shift
+  (( $# )) || return 0
+  printf '%s\n' "$@" | awk -v w="$w" '
+    function lev(s, t,   i, j, ls, lt, a, b, c, m, d) {
+      ls = length(s); lt = length(t); split("", d)
+      for (i = 0; i <= ls; i++) d[i, 0] = i
+      for (j = 0; j <= lt; j++) d[0, j] = j
+      for (i = 1; i <= ls; i++)
+        for (j = 1; j <= lt; j++) {
+          a = d[i-1, j] + 1; b = d[i, j-1] + 1
+          c = d[i-1, j-1] + (substr(s, i, 1) != substr(t, j, 1))
+          m = a; if (b < m) m = b; if (c < m) m = c
+          if (i > 1 && j > 1 && substr(s, i, 1) == substr(t, j-1, 1) && substr(s, i-1, 1) == substr(t, j, 1)) {
+            a = d[i-2, j-2] + 1; if (a < m) m = a
+          }
+          d[i, j] = m
+        }
+      return d[ls, lt]
+    }
+    BEGIN { ow = w; w = tolower(w); best = -1; np = 0; nb = 0; fix = ""; same = 0 }
+    {
+      c = $0; if (c == "" || (c in seen)) next
+      seen[c] = 1; lc = tolower(c)
+      if (lc == w) { if (c != ow) fix = c; else same = 1; next }
+      if (length(w) >= 4 && index(lc, w) == 1) pre[++np] = c
+      x = lev(w, lc)
+      if (best < 0 || x < best) { best = x; nb = 0 }
+      if (x == best && nb < 3) out[++nb] = c
+    }
+    END {
+      if (fix != "") { print fix; exit }
+      if (same) exit
+      if (np == 1) { print pre[1]; exit }
+      n = length(w); if (n <= 2) exit
+      lim = 2; if (n <= 4) lim = 1; if (n >= 10) lim = 3
+      if (best >= 0 && best <= lim) { s = out[1]; for (i = 2; i <= nb; i++) s = s " " out[i]; print s }
+    }'
+}
+# " — did you mean --pwd?", or nothing
+_did_you_mean() {
+  local s; s=$(_suggest "$@")
+  [[ -n "$s" ]] || return 0
+  printf ' — did you mean %s?' "${s// / or }"
+}
+# The strict-option error, exit 2. With a near miss: "did you mean X? <not done>."; with
+# none: "<not done>. An option meant for the agent itself goes after --: <hint>".
+# $1 = "amux exec", $2 = the word, $3 = what was not done, $4 = the -- hint ("" = none),
+# then the candidates.
+_unknown_option() {
+  local who="$1" w="$2" nd="$3" hint="$4" s; shift 4
+  s=$(_suggest "${w%%=*}" "$@")
+  if [[ -n "$s" ]]; then
+    echo "${RED}error:${RESET} $who: unknown option '$w' — did you mean ${s// / or }? $nd." >&2
+  elif [[ -n "$hint" ]]; then
+    echo "${RED}error:${RESET} $who: unknown option '$w'. $nd. An option meant for the agent itself goes after --: $hint" >&2
+  else
+    echo "${RED}error:${RESET} $who: unknown option '$w'. $nd." >&2
+  fi
+  exit 2
+}
+# A command's options, from the completion table ($1 = local | remote, $2 = the command)
+_verb_options() {
+  local line verbs v rest
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    verbs=${line%%|*}; rest=${line#*|}; rest=${rest#*|}; rest=${rest%|*}
+    for v in $verbs; do [[ $v == "$2" ]] && { printf '%s' "$rest"; return 0; }; done
+  done < <(_completion_spec "$1" 2>/dev/null)
+  return 0
+}
+# A path with the home folder written as ~
+_tilde() { local p="$1"; [[ "$p" == "$HOME" || "$p" == "$HOME"/* ]] && p="~${p#"$HOME"}"; printf '%s' "$p"; }
 not_running() { die "session '$1' is not running (start it: amux start $1)"; }
 
 need_tmux() {
@@ -1072,10 +1155,12 @@ check_env_value() {
 # the array _COLOR_REST (the remaining arguments, order kept).
 _split_color_flag() {
   _COLOR_PIN=""; _COLOR_REST=()
-  local a nxt=0
+  local a nxt=0 dd=0
   for a in "$@"; do
+    if (( dd )); then _COLOR_REST+=("$a"); continue; fi   # after --: the agent's words
     if (( nxt )); then _COLOR_PIN="$a"; nxt=0; continue; fi
     case "$a" in
+      --)        dd=1; _COLOR_REST+=("$a") ;;
       --color)   nxt=1 ;;
       --color=*) _COLOR_PIN="${a#--color=}" ;;
       *)         _COLOR_REST+=("$a") ;;
@@ -1096,6 +1181,190 @@ AMUX_AGENT_VALUE_FLAGS="--model --permission-mode --system-prompt --append-syste
 # (--strict-mcp-config takes no value: it sat in the value list until 2026-11-23 and
 # swallowed whatever flag followed it)
 AMUX_AGENT_BOOL_FLAGS="--dangerously-skip-permissions --allow-dangerously-skip-permissions --verbose --chrome --no-chrome --debug --disable-slash-commands --no-session-persistence --ide --fork-session --strict-mcp-config"
+# What exec also lets through to its launch, and start takes: start's own one-launch
+# options, and the agent words amux hands on (claude's resume and continue). Any other
+# word that looks like an option is refused, with the closest real one named (2026-11-30:
+# `exec … --pwed` reached the agent); an option for the agent itself goes after `--`.
+AMUX_START_ONCE="--fresh --no-attach --detach --no-partners -m --continue -c --resume -r"
+# The attach lanes reach a session on another box (amux -H <box> …)
+AMUX_LANE_FLAGS="--mosh --cc --plain"
+
+# ── --default (2026-11-30) ────────────────────────────────────────────────────
+# `amux exec|register <name> --default`: the options CC_DEFAULT_OPTIONS names in
+# ~/.amux/defaults.env (amux defaults edit), e.g.
+#   CC_DEFAULT_OPTIONS="--pwd --provider claude --model opus"
+# Nothing is built in: the preset is whatever that file says.
+_DEFAULT_FILES=("$CC_DEFAULTS")
+
+# Sets _DEF_PRESET and _DEF_SRC from the first file that sets CC_DEFAULT_OPTIONS (empty =
+# switched off there); status 1 when none does. Read in a subshell, so nothing else in
+# the file reaches this run.
+_default_preset() {
+  local f v rc
+  _DEF_PRESET=""; _DEF_SRC=""
+  for f in "${_DEFAULT_FILES[@]}"; do
+    [[ -f "$f" ]] || continue
+    rc=0
+    v=$(set +eu; unset CC_DEFAULT_OPTIONS; . "$f" >/dev/null 2>&1
+        [[ -n ${CC_DEFAULT_OPTIONS+x} ]] || exit 4; printf '%s' "$CC_DEFAULT_OPTIONS") || rc=$?
+    (( rc == 4 )) && continue
+    (( rc == 0 )) || die "cannot read $f"
+    _DEF_PRESET="$v"; _DEF_SRC="$f"
+    return 0
+  done
+  return 1
+}
+# The preset as words (shell quoting, as in stored flags) -> _DEF_TOKS
+_default_tokens() {
+  _DEF_TOKS=()
+  local t
+  while IFS= read -r -d '' t; do _DEF_TOKS+=("$t"); done < <(python3 -c '
+import shlex, sys
+try:
+    words = shlex.split(sys.argv[1])
+except ValueError as e:
+    words = ["\x01" + str(e)]
+for w in words:
+    sys.stdout.write(w + "\0")' "$1")
+  if [[ "${_DEF_TOKS[0]:-}" == $'\x01'* ]]; then
+    die "CC_DEFAULT_OPTIONS in $(_tilde "$_DEF_SRC"): ${_DEF_TOKS[0]#?}"
+  fi
+}
+# exec/register options that take a value
+_def_takes_value() { [[ " $AMUX_AGENT_VALUE_FLAGS --provider --account --dir --desc --color -m " == *" $1 "* ]]; }
+# What overrides a preset word: the same option; one folder; one access level
+_def_slot() {
+  case "$1" in
+    --dir|--pwd) printf folder ;;
+    --full-access|--yolo|--net-sandbox|--full-sandbox|--dangerously-skip-permissions) printf access ;;
+    --model|-m) printf model ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+# A word that belongs to the preset's agent (left out when another agent runs)
+_def_agent_word() {
+  case "$1" in
+    --dangerously-skip-permissions) return 1 ;;   # = --full-access, spelled per agent at start
+    --model|-m|--account|--autoprompt|--partners) return 0 ;;
+  esac
+  [[ " $AMUX_AGENT_VALUE_FLAGS $AMUX_AGENT_BOOL_FLAGS " == *" $1 "* ]]
+}
+_def_family() { case "$1" in claude|iterm2) printf claude ;; *) printf '%s' "$1" ;; esac; }
+
+# In: $1 = exec | register, $2 = local | remote, then the arguments. Out: _DEF_ARGS (the
+# arguments to parse; --default and --noprompt taken out), _DEF_ON (1 = --default given),
+# _DEF_ASK (0 = --noprompt), _DEF_SRC. What the command line says wins over the preset:
+# the same option, the folder (--dir or --pwd), the access (--full-access or a sandbox).
+# A --provider other than the preset's leaves out the preset's model, account and agent
+# flags (they belong to the preset's agent); claude and iterm2 count as one agent.
+# Through -H the preset's --pwd is left out: the folder you are in is on this machine.
+_expand_default() {
+  local verb="$1" mode="$2"; shift 2
+  _DEF_ARGS=(); _DEF_ON=0; _DEF_ASK=1; _DEF_SRC=""
+  local typed=() after=() a nxt=0 noprompt=0 dd=0
+  for a in "$@"; do
+    if (( dd )); then after+=("$a"); continue; fi
+    if (( nxt )); then typed+=("$a"); nxt=0; continue; fi
+    case "$a" in
+      --) dd=1; after+=("$a") ;;
+      --default) _DEF_ON=1 ;;
+      --noprompt) noprompt=1 ;;
+      --default=*|--noprompt=*) die "${a%%=*} takes no value" ;;
+      *) typed+=("$a"); _def_takes_value "$a" && nxt=1 ;;
+    esac
+  done
+  if (( ! _DEF_ON )); then
+    (( ! noprompt )) || die "--noprompt goes with --default: it skips the question --default asks (amux $verb <name> --default --noprompt)"
+    _DEF_ARGS=("$@"); return 0
+  fi
+  (( noprompt )) && _DEF_ASK=0
+  _default_preset || die "--default has nothing to fill in: set CC_DEFAULT_OPTIONS in $(_tilde "$CC_DEFAULTS"), e.g. CC_DEFAULT_OPTIONS=\"--pwd --provider claude --model opus\" (amux defaults edit)"
+  local src; src=$(_tilde "$_DEF_SRC")
+  _default_tokens "$_DEF_PRESET"
+  (( ${#_DEF_TOKS[@]} )) || die "--default is switched off here: CC_DEFAULT_OPTIONS is empty in $src"
+  # the command line: which slots it fills, and its provider
+  local tslots=" " tprov="" pprov="" i=0 t k
+  while (( i < ${#typed[@]} )); do
+    t=${typed[i]}; k=${t%%=*}
+    if [[ $t == -* ]]; then
+      tslots+="$(_def_slot "$k") "
+      if [[ $k == --provider ]]; then
+        if [[ $t == *=* ]]; then tprov=${t#*=}; else tprov=${typed[i+1]:-}; fi
+      fi
+      if [[ $t != *=* ]] && _def_takes_value "$k"; then i=$((i+1)); fi
+    fi
+    i=$((i+1))
+  done
+  # the preset: options only, each one register/exec stores; its provider
+  local known=" $AMUX_AGENT_VALUE_FLAGS $AMUX_AGENT_BOOL_FLAGS --provider --account --dir --pwd --desc --color --full-access --yolo --net-sandbox --full-sandbox --autoprompt --partners "
+  i=0
+  while (( i < ${#_DEF_TOKS[@]} )); do
+    t=${_DEF_TOKS[i]}; k=${t%%=*}
+    case "$t" in
+      --|--default|--noprompt) die "CC_DEFAULT_OPTIONS in $src: '$t' does not belong there" ;;
+      -*) [[ "$known" == *" $k "* ]] || die "CC_DEFAULT_OPTIONS in $src: unknown option '$k'$(_did_you_mean "$k" $known)" ;;
+      *)  die "CC_DEFAULT_OPTIONS in $src holds options only: '$t' is not one" ;;
+    esac
+    if [[ $k == --provider ]]; then
+      if [[ $t == *=* ]]; then pprov=${t#*=}; else pprov=${_DEF_TOKS[i+1]:-}; fi
+    fi
+    if [[ $t != *=* ]] && _def_takes_value "$k"; then
+      (( i + 1 < ${#_DEF_TOKS[@]} )) || die "CC_DEFAULT_OPTIONS in $src: $k needs a value"
+      i=$((i+1))
+    fi
+    i=$((i+1))
+  done
+  local other=0
+  if [[ -n $tprov && -n $pprov && "$(_def_family "$(normalize_provider "$tprov")")" != "$(_def_family "$(normalize_provider "$pprov")")" ]]; then
+    other=1
+  fi
+  # the preset's words nothing typed overrides, then what was typed
+  local keep=() n
+  i=0
+  while (( i < ${#_DEF_TOKS[@]} )); do
+    t=${_DEF_TOKS[i]}; k=${t%%=*}; n=1
+    if [[ $t != *=* ]] && _def_takes_value "$k"; then n=2; fi
+    if [[ "$tslots" == *" $(_def_slot "$k") "* ]] || { (( other )) && _def_agent_word "$k"; } \
+       || [[ $mode == remote && $k == --pwd ]]; then
+      i=$((i+n)); continue
+    fi
+    keep+=("${_DEF_TOKS[@]:i:n}")
+    i=$((i+n))
+  done
+  _DEF_ARGS=(${keep[@]+"${keep[@]}"} ${typed[@]+"${typed[@]}"} ${after[@]+"${after[@]}"})
+}
+
+# The question --default asks before anything is written or started, unless --noprompt.
+# $1 = the command line it comes to, $2 = a line about the folder. No terminal to ask
+# on: refused.
+_confirm_default() {
+  (( _DEF_ASK )) || return 0
+  [[ -t 0 ]] || die "--default asks before it runs, and there is no terminal to ask on: add --noprompt to go ahead without asking"
+  {
+    echo "--default ${DIM}(CC_DEFAULT_OPTIONS in $(_tilde "$_DEF_SRC"))${RESET} with what you typed comes to:"
+    echo "  ${BOLD}$1${RESET}"
+    [[ -z "${2:-}" ]] || echo "  $2"
+    printf 'Are you sure you want this? [y/N] '
+  } >&2
+  local ans=""
+  IFS= read -r ans || ans=""
+  case "$ans" in y|Y|yes|Yes|YES) return 0 ;; esac
+  echo "nothing done" >&2
+  exit 1
+}
+# After parse_claude_flags: where session $1 will run, and whether it is new
+_default_folder_line() {
+  local f="$CC_SESSIONS/$1.env" d
+  if [[ -n "$CC_DIR" ]]; then
+    d="folder: $(_tilde "$CC_DIR")"
+  elif [[ -f "$f" ]]; then
+    d="folder: $(_tilde "$(sed -n 's/^CC_DIR="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$f" | head -1)") (as registered)"
+  else
+    d="folder: $(_tilde "$PWD")"
+  fi
+  if [[ -f "$f" ]]; then d="$d · '$1' exists: registered again with these options"; else d="$d · a new session"; fi
+  printf '%s' "$d"
+}
 
 parse_claude_flags() {
   CC_FLAGS=()
@@ -1220,7 +1489,37 @@ parse_claude_flags() {
       --worktree)
         die "--worktree is an option of 'amux -H <box> exec' (the box's server creates the worktree); this box's register/exec has no such option"
         ;;
-      # Everything else goes to extra args
+      # After --: the agent's own words for this one launch, as typed (exec only).
+      --)
+        [[ "${_PCF_VERB:-exec}" == exec ]] \
+          || die "register stores a session's options; the agent's own words belong to one launch: amux exec|start <name> … -- <words>"
+        CC_EXTRA_ARGS+=("$@")
+        break
+        ;;
+      # The attach lanes reach a session on another box; this one is on this box
+      # (amux attach says the same and attaches).
+      --mosh|--cc|--plain)
+        [[ "${_PCF_VERB:-exec}" == exec ]] \
+          || { echo "${RED}error:${RESET} register does not know '$1' — it stores a session's options; attaching is for: amux exec|start <name> …" >&2; exit 2; }
+        echo "amux exec: $1 is for a session on another box (amux -H <box> exec …); this one is on this box — attaching here" >&2
+        shift
+        ;;
+      -*)
+        # exec: start's one-launch options and the resume words go on to start
+        if [[ " $AMUX_START_ONCE " == *" ${1%%=*} "* ]]; then
+          if [[ "${_PCF_VERB:-exec}" == exec ]]; then CC_EXTRA_ARGS+=("$1"); shift; continue; fi
+          echo "${RED}error:${RESET} register does not know '$1' — it stores a session's options; '${1%%=*}' belongs to one launch: amux exec|start <name> …" >&2
+          exit 2
+        fi
+        if [[ "${_PCF_VERB:-exec}" == exec ]]; then
+          _unknown_option "amux exec" "$1" "Nothing was registered or started" "amux exec ${_PCF_NAME:-<name>} … -- $1" \
+            $(_verb_options local exec) $AMUX_START_ONCE $AMUX_LANE_FLAGS
+        fi
+        _unknown_option "amux register" "$1" "Nothing was registered (amux help flags lists what it stores)" "" \
+          $(_verb_options local register)
+        ;;
+      # A word that is not an option (a prompt) goes to that one launch (exec);
+      # register refuses it below.
       *)
         CC_EXTRA_ARGS+=("$1")
         shift
@@ -1336,8 +1635,14 @@ cmd_register() {
   validate_name "$name"
   shift
 
+  # --default: the preset from the config file, under what was typed (see _expand_default)
+  _expand_default register local "$@"
+  set -- ${_DEF_ARGS[@]+"${_DEF_ARGS[@]}"}
+  local _shown=""
+  if (( _DEF_ON )); then _shown=$(quote_argv "$@") || _shown="$*"; fi
   _split_color_flag "$@"
   set -- ${_COLOR_REST[@]+"${_COLOR_REST[@]}"}
+  local _PCF_VERB=register _PCF_NAME="$name"
   parse_claude_flags "$@"
   # register only stores: anything it does not recognise used to vanish without a
   # word (`--strict-mcp-config --model opus` once lost the model this way).
@@ -1345,6 +1650,7 @@ cmd_register() {
     echo "${RED}error:${RESET} register does not know '${CC_EXTRA_ARGS[0]}' — it stores a session's options and the agent flags amux knows; a prompt or a one-launch flag belongs to: amux exec $name … / amux start $name …" >&2
     exit 2
   fi
+  if (( _DEF_ON )); then _confirm_default "amux register $name $_shown" "$(_default_folder_line "$name")"; fi
 
   _write_registration register "$name"
 
@@ -1959,8 +2265,10 @@ cmd_start() {
   # One-shot account (2026-09-05): `amux start <name> --account team` puts THIS
   # launch on the other Claude identity without touching the stored choice.
   local _fresh=0 _oneshot_full_access=0 _oneshot_sandbox="" _ft _acct_override="" _acct_next=0 _noattach=0
-  local _f_rest=() _autoprompt=0 _color_next=0 _partners=0 _partners_once=""
+  local _f_rest=() _autoprompt=0 _color_next=0 _partners=0 _partners_once="" _f_dd=0 _f_verb=()
   for _ft in "$@"; do
+    # after --: the agent's own words for this launch, handed on as typed, unchecked
+    if (( _f_dd )); then _f_verb+=("$_ft"); continue; fi
     if (( _prov_next )); then provider_override="$_ft"; _prov_next=0; continue; fi
     if (( _color_next )); then AMUX_COLOR_ONESHOT="$_ft"; _color_next=0; continue; fi
     if (( _acct_next )); then
@@ -1982,8 +2290,26 @@ cmd_start() {
       --account=*) _acct_override=$(normalize_account "${_ft#--account=}"); [[ "$_acct_override" == none ]] || validate_account "$_acct_override" ;;
       --color) _color_next=1 ;;        # one-shot tab/square color for this launch (amux color)
       --color=*) AMUX_COLOR_ONESHOT="${_ft#--color=}" ;;
+      --) _f_dd=1 ;;
+      # an attach lane reaches a session on another box; this one is on this box
+      --mosh|--cc|--plain) echo "amux start: $_ft is for a session on another box (amux -H <box> start …); '$name' is on this box — attaching here" >&2 ;;
+      --default|--noprompt) die "$_ft is an exec/register option (it fills in a session's options): amux exec $name --default …" ;;
       *)       _f_rest+=("$_ft") ;;
     esac
+  done
+  # Strict (2026-11-30): an option start does not know is refused before anything
+  # starts, with the closest real one named. The agent's own options go after --.
+  local _si=0 _sw _sk _snv=0
+  while (( _si < ${#_f_rest[@]} )); do
+    _sw=${_f_rest[_si]}; _sk=${_sw%%=*}; _si=$((_si+1))
+    if (( _snv )); then _snv=0; continue; fi          # the value of the option before
+    [[ $_sw == -* ]] || continue                      # a prompt or a value: the agent's
+    if [[ " $AMUX_AGENT_VALUE_FLAGS -m " == *" $_sk "* ]]; then
+      [[ $_sw == *=* ]] || _snv=1
+    elif [[ " $AMUX_AGENT_BOOL_FLAGS $AMUX_START_ONCE --dir --pwd --worktree --desc " != *" $_sk "* ]]; then
+      _unknown_option "amux start" "$_sw" "Nothing was started" "amux start $name … -- $_sw" \
+        $(_verb_options local start) $AMUX_START_ONCE $AMUX_LANE_FLAGS $AMUX_AGENT_VALUE_FLAGS $AMUX_AGENT_BOOL_FLAGS
+    fi
   done
   (( _prov_next )) && die "--provider needs a value (one of: $AMUX_PROVIDERS)"
   if [[ -n "$provider_override" ]]; then
@@ -2669,10 +2995,12 @@ PYEOF
     q=$(quote_flags "$session_flags") || die "failed to quote CC_FLAGS"
     [[ -n "$q" ]] && cmd="$cmd $q"
   fi
-  # Apply any extra inline args from `amux start NAME -- ...`. These are
+  # Apply any extra inline args: the words start let through, then what came after
+  # `amux start NAME … -- ` (as typed; the -- itself is amux's). These are
   # already tokenized argv (the user's outer shell parsed them), so we
   # quote each token via quote_argv. Without this, the v1 plan's $*
   # would lose quoting boundaries when re-evaluated by the nested shell.
+  set -- "$@" ${_f_verb[@]+"${_f_verb[@]}"}
   if [[ $# -gt 0 ]]; then
     local q
     q=$(quote_argv "$@") || die "failed to quote inline arguments"
@@ -2859,9 +3187,17 @@ cmd_exec() {
   validate_name "$name"
   shift
 
+  # --default: the preset from the config file, under what was typed (see _expand_default)
+  _expand_default exec local "$@"
+  set -- ${_DEF_ARGS[@]+"${_DEF_ARGS[@]}"}
+  local _shown=""
+  if (( _DEF_ON )); then _shown=$(quote_argv "$@") || _shown="$*"; fi
   _split_color_flag "$@"
   set -- ${_COLOR_REST[@]+"${_COLOR_REST[@]}"}
+  local _PCF_VERB=exec _PCF_NAME="$name"
   parse_claude_flags "$@"
+  # Every option is checked above; nothing is written or started before the question.
+  if (( _DEF_ON )); then _confirm_default "amux exec $name $_shown" "$(_default_folder_line "$name")"; fi
 
   # Register if not exists, or update (see _write_registration for what is kept).
   _write_registration exec "$name"
@@ -3692,10 +4028,18 @@ cmd_defaults() {
   case "$subcmd" in
     show)
       if [[ -s "$CC_DEFAULTS" ]]; then
-        echo "${BOLD}Global defaults:${RESET}"
+        echo "${BOLD}Global defaults:${RESET} ${DIM}($(_tilde "$CC_DEFAULTS"))${RESET}"
         cat "$CC_DEFAULTS"
       else
         echo "${DIM}No defaults set. Run: amux defaults edit${RESET}"
+      fi
+      # what --default fills in (exec/register), and from which file
+      local _dshow="(switched off: empty)"
+      if _default_preset; then
+        [[ -z "$_DEF_PRESET" ]] || _dshow="$_DEF_PRESET"
+        echo "${BOLD}--default:${RESET} $_dshow ${DIM}(CC_DEFAULT_OPTIONS in $(_tilde "$_DEF_SRC"))${RESET}"
+      else
+        echo "${DIM}--default: nothing set (CC_DEFAULT_OPTIONS=\"…\" in $(_tilde "$CC_DEFAULTS"))${RESET}"
       fi
       ;;
     edit)
@@ -4442,8 +4786,14 @@ ${BOLD}Key commands:${RESET}
   amux exec <name> --provider <p> [--dir <path> | --pwd] [--full-access | --net-sandbox | --full-sandbox] [--autoprompt] [--partners]
                                  Register + start in one step (--provider REQUIRED for a new session:
                                  claude|codex|gemini|opencode|iterm2|agy)
-  amux start <name> [--fresh] [--full-access | --net-sandbox | --full-sandbox] [--autoprompt] [--partners | --no-partners] [--no-attach] [--color <c>]
-                                 Start a registered session (flags apply to this launch only)
+  amux exec <name> --default [--noprompt] [options]
+                                 The options CC_DEFAULT_OPTIONS names in ~/.amux/defaults.env (amux
+                                 defaults edit / show), under the ones typed; asks "Are you sure?"
+                                 first unless --noprompt. register takes it too
+  amux start <name> [--fresh] [--full-access | --net-sandbox | --full-sandbox] [--autoprompt] [--partners | --no-partners] [--no-attach] [--color <c>] [-- <agent words>]
+                                 Start a registered session (flags apply to this launch only). An option
+                                 amux does not know is refused, with the closest one named; the agent's
+                                 own options go after --
   amux attach <name>             Attach to a running session (detach: Ctrl-b d); amux 3 = session #3 from ls
   amux up [<box>] <name> [flags] Start if needed, THEN attach (== amux-up; also amux -H <box> up <name>)
   amux peek <name> [lines]       Last N lines without attaching (default: 30)
@@ -4771,9 +5121,21 @@ ${BOLD}Agent flags (on register/exec):${RESET}
                                Leave it out once: amux start <name> --no-partners
   --verbose                    Verbose mode
   --chrome / --no-chrome       Browser automation toggle
-  The flags above are STORED by register/exec (--opt=value works too). Any other option
-  or word on exec goes to that one launch (register refuses it). Through -H the box
-  stores the same ones.
+  --default                    Fill in the options CC_DEFAULT_OPTIONS names in
+                               ~/.amux/defaults.env (amux defaults edit; amux defaults
+                               show prints it), e.g. "--pwd --provider claude --model opus".
+                               What you type wins: the same option, the folder (--dir
+                               or --pwd), the access (--full-access or a sandbox). A
+                               --provider other than the preset's leaves out its model,
+                               account and agent flags. Asks "Are you sure you want
+                               this?" with the whole command first. Through -H the
+                               preset's --pwd is left out (pass --dir <path on the box>)
+  --noprompt                   With --default: go ahead without asking
+  The flags above are STORED by register/exec (--opt=value works too). exec also takes
+  start's one-launch options (--no-attach, --fresh, --continue, --resume …) and a prompt;
+  any other option is refused, with the closest real one named, before anything is
+  registered or started. The agent's own options go after --, as typed, for that
+  launch (exec <name> … -- --some-agent-flag). Through -H the box stores the same ones.
 EOF
     ;;
     examples) cat <<EOF
@@ -4786,6 +5148,10 @@ ${BOLD}Examples:${RESET}
   amux provider api codex                # change an existing session's agent
   amux start api --fresh                 # cold-start: skip auto-resume this once
   amux exec frontend --provider claude --append-system-prompt "React + Tailwind"
+  amux exec api --default                # the options in CC_DEFAULT_OPTIONS; asks first
+  amux exec api --default --account T --noprompt   # the same, on account T, without asking
+  amux exec api --default --provider codex         # codex: the preset's model and account are left out
+  amux start review -- --search          # an option for the agent itself goes after --
   amux send api "fix the auth bug in login.ts"
   amux send api --keys 'C-c'
   amux peek api 50
@@ -4865,8 +5231,8 @@ cmd_completion() {
 #   <words> (@topics = help topics, @cmds = this box's commands); - = nothing to offer.
 _completion_spec() {
   local agent="$AMUX_AGENT_VALUE_FLAGS $AMUX_AGENT_BOOL_FLAGS"
-  local startopts="--fresh --no-attach --detach --provider --account --full-access --net-sandbox --full-sandbox --autoprompt --partners --no-partners --color"
-  local regopts="--provider --account --dir --desc --full-access --yolo --net-sandbox --full-sandbox --autoprompt --partners"
+  local startopts="--fresh --no-attach --detach --provider --account --full-access --yolo --net-sandbox --full-sandbox --autoprompt --partners --no-partners --color --continue --resume"
+  local regopts="--provider --account --dir --desc --full-access --yolo --net-sandbox --full-sandbox --autoprompt --partners --default --noprompt"
   case "$1" in
     local) cat <<EOF
 start|session|$startopts --find|start a registered session and attach
@@ -4878,7 +5244,7 @@ stop kill|session|--now --find|stop a session
 ls list|-|-c --compact --bare|list sessions
 pick choose|box|-A -R --machines --sessionid --list|pick a session interactively
 register reg|session|$regopts --pwd --color $agent|register a session without starting it
-exec run|session|$regopts --pwd --color --no-attach --detach $agent|register and start in one step
+exec run|session|$regopts --pwd --color --no-attach --detach --fresh --continue --resume $agent|register and start in one step
 rm remove del|session|--force|remove a session
 rmnum|-|-y --yes --force|remove sessions by amux ls row number
 search find|-|--corefleet --mainfleet --fleetall --fleet --providers --in --prompt -w --word -s --case-sensitive --no-orphans -t -e --and --since --show -n --agentic --local --continue --provider --model --effort --account --raw --sessions -c --compact --regex --matchstring|find sessions by conversation, files or name
@@ -5469,15 +5835,28 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
         *)    cmd_help_topic "$1" || cmd_subhelp "$1" || { echo "${RED}error:${RESET} no help for '$1' — topics: $HELP_TOPICS all; commands: amux help" >&2; exit 2; } ;;
       esac ;;
     version|--version|-v) echo "amux v${CC_VERSION}" ;;
-    # for amux-remote (exec/register through -H store the same agent flags): two lines
-    __agent-flags)    printf '%s\n%s\n' "$AMUX_AGENT_VALUE_FLAGS" "$AMUX_AGENT_BOOL_FLAGS" ;;
+    # for amux-remote (exec/register through -H store the same agent flags): the value
+    # flags, the flags without a value, and (2026-11-30) what start takes for one launch
+    __agent-flags)    printf '%s\n%s\n%s\n' "$AMUX_AGENT_VALUE_FLAGS" "$AMUX_AGENT_BOOL_FLAGS" "$AMUX_START_ONCE" ;;
+    # for amux-remote (2026-11-30): " — did you mean …?" for <word> among the options of
+    # <verb> in the local or remote table (and any candidates after the word)
+    __did-you-mean)   shift; _did_you_mean "${3:-}" $(_verb_options "${1:-local}" "${2:-}") "${@:4}" ;;
+    # for amux-remote: --default worked out here (one rule): ON=, ASK=, SRC= and then the
+    # arguments, each followed by a NUL byte. $2 = exec | register.
+    __default-args)   shift; _dv=${1:-exec}; shift
+                      _expand_default "$_dv" remote "$@"
+                      printf 'ON=%s\0ASK=%s\0SRC=%s\0' "$_DEF_ON" "$_DEF_ASK" "$_DEF_SRC"
+                      if (( ${#_DEF_ARGS[@]} )); then printf '%s\0' "${_DEF_ARGS[@]}"; fi ;;
+    # for amux-remote: the --default question. $2 = the config file, $3 = the command
+    # line, $4 = the folder line.
+    __default-confirm) _DEF_ASK=1; _DEF_SRC=${2:-}; _confirm_default "${3:-}" "${4:-}" ;;
     "")               cmd_dashboard ;;
     *)
       # `amux <name>` attaches (a unique prefix or an amux ls row number works too).
       # Until 2026-11-27 any failure read "unknown command": an ambiguous name, and an
       # attach that failed, both hid their own message.
       if [[ "$1" == -* ]]; then
-        echo "${RED}error:${RESET} amux: unknown option '$1' (see amux help)" >&2; exit 2
+        echo "${RED}error:${RESET} amux: unknown option '$1'$(_did_you_mean "${1%%=*}" -H --host -A --all --mosh --cc --plain --help --version) (see amux help)" >&2; exit 2
       fi
       if _err=$( (resolve_session "$1") 2>&1 >/dev/null ); then
         name=$(resolve_session "$1")
@@ -5486,7 +5865,15 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
       case "$_err" in
         *ambiguous*) die "$(printf '%s' "$_err" | sed -e $'s/\x1b\\[[0-9;]*m//g' -e 's/^error: //')" ;;
       esac
-      echo "${RED}error:${RESET} unknown command: $1 — and no session on this box is called that (amux help lists the commands, amux ls the sessions)" >&2
+      # the closest command or session name (a mistyped command, 2026-11-30)
+      _cands=$(_completion_spec local 2>/dev/null | sed 's/|.*//')
+      for _f in "$CC_SESSIONS"/*.env; do [[ -f "$_f" ]] && _cands+=" $(basename "$_f" .env)"; done
+      _s=$(_suggest "$1" $_cands)
+      if [[ -n "$_s" ]]; then
+        echo "${RED}error:${RESET} unknown command: $1 — did you mean ${_s// / or }? No session on this box is called '$1' either (amux help lists the commands, amux ls the sessions)" >&2
+      else
+        echo "${RED}error:${RESET} unknown command: $1 — and no session on this box is called that (amux help lists the commands, amux ls the sessions)" >&2
+      fi
       exit 2
       ;;
   esac

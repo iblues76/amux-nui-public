@@ -4,7 +4,7 @@ amux-nui-public is a build of [**amux**](https://github.com/mixpeek/amux) that i
 
 It is the setup that I use every day, with the personal parts taken out. It contains no machine names, accounts, addresses or credentials, so you add your own.
 
-**Version 0.8.1**. It bundles a modified amux (`bin/amux`, `bin/amux-server.py`, `bin/amux-remote`) with the same number; `amux version` prints it.
+**Version 0.8.2**. It bundles a modified amux (`bin/amux`, `bin/amux-server.py`, `bin/amux-remote`) with the same number; `amux version` prints it.
 
 It runs on **macOS** and **Linux**, and on **Windows inside WSL2**. [What you need](#what-you-need) lists what each system needs.
 
@@ -62,7 +62,9 @@ amux stop api            # the conversation is kept; `amux start api` resumes it
 amux --help              # everything else
 ```
 
-A new session needs `--provider`, which is `claude`, `codex`, `gemini`, `opencode` or `agy`. With `opencode`, amux accepts local models only and refuses cloud providers. `--partners` (opencode only) starts it with `OPENCODE_PARTNERS=1`, for a plugin that hides some models unless that variable is set; without the flag amux unsets the variable for the agent. `--model`, `--full-access` and any other flags for the agent are passed on to it and remembered. codex, agy and opencode run with full access unless you add `--net-sandbox` or `--full-sandbox`, which keep the agent's commands inside the session folder, with or without network. See [docs/sandbox.md](docs/sandbox.md).
+A new session needs `--provider`, which is `claude`, `codex`, `gemini`, `opencode` or `agy`. With `opencode`, amux accepts local models only and refuses cloud providers. `--partners` (opencode only) starts it with `OPENCODE_PARTNERS=1`, for a plugin that hides some models unless that variable is set; without the flag amux unsets the variable for the agent. `--model`, `--full-access` and the agent flags amux knows (`amux help flags`) are passed on and remembered. An option amux does not know is refused before anything starts, and amux names the closest one (`--pwed`: did you mean `--pwd`?); an option meant for the agent itself goes after `--`, as in `amux start review -- --search`. codex, agy and opencode run with full access unless you add `--net-sandbox` or `--full-sandbox`, which keep the agent's commands inside the session folder, with or without network. See [docs/sandbox.md](docs/sandbox.md).
+
+**Your usual options in one word.** Put them in `~/.amux/defaults.env` (`amux defaults edit`), for example `CC_DEFAULT_OPTIONS="--pwd --provider claude --model opus"`, and `amux exec api --default` uses them. An option you type wins over the same one there (`--default --account team`); a different `--provider` leaves out the preset's model, account and agent flags. amux shows the whole command and asks "Are you sure you want this?" first; `--noprompt` skips the question.
 
 There is also a web dashboard, which you can use from a phone on your private network. Run `amux serve`, then open `https://localhost:8822`.
 
@@ -96,6 +98,7 @@ amux-config test --all
 
 amux -H desktop ls -c                        # that machine's sessions
 amux -H desktop exec review --provider codex --dir '~/work/review'
+amux -H desktop review                       # attach to it, as `amux review` does here
 amux -A                                      # every machine at once
 amux pick -A                                 # fuzzy-pick any session anywhere, attach
 ```

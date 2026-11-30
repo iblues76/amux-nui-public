@@ -34,6 +34,9 @@
 #   7l. the bundled helpers answer -h
 #   7m. API keys for codex, gemini and opencode: --account <key name>, refusals by
 #       name, amux account, the A badge, and the same rules in the server
+#   7n. an option amux does not know is refused, with the closest one named; the
+#       agent's own options after --; --default from ~/.amux/defaults.env; and
+#       amux -H <box> <name> attaching
 #   8. the audit catches a planted secret
 #
 # Usage:
@@ -1441,6 +1444,77 @@ rm -f "$E/mock/tmux" "$E/mock/opencode" "$E/mock/codex" "$E/mock/gemini" "$AMUX_
 [ "$_ocfg_made" = 1 ] && rm -f "$_ocfg"
 for n in kc1 kc2 kc4 kg1 kg2 ko1 ko2 ko3; do A rm $n >/dev/null; done
 rm -f "$_kd/oaikey.key" "$_kd/gemkey.key" "$_kd/antkey.key"
+
+# ── 7n. strict options, --default, amux -H <box> <name> ───────────────────────
+sect "7n. unknown options refused (did you mean …?), --default, amux -H <box> <name>"
+mkdir -p "$E/d7n"
+_dfl="$CC_HOME/defaults.env"; _dsave=$(cat "$_dfl" 2>/dev/null || true)
+cat > "$E/mock/tmux" <<'SH'
+#!/bin/sh
+case "${1:-}" in
+  new-session) for a in "$@"; do last="$a"; done; printf '%s\n' "$last" > "$AMUX_T7N_LOG" ;;
+  has-session|list-sessions|list-panes|respawn-pane) exit 1 ;;
+  display-message) echo 0 ;;
+esac
+exit 0
+SH
+printf '#!/bin/sh\nexit 0\n' > "$E/mock/codex"; printf '#!/bin/sh\nexit 0\n' > "$E/mock/claude"
+cat > "$E/mock/ssh" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$AMUX_T7N_SSH"
+exit 0
+SH
+cat > "$E/mock/curl" <<'SH'
+#!/usr/bin/env bash
+url=""; for a in "$@"; do case "$a" in http://*|https://*) url="$a" ;; esac; done
+case "$url" in
+  *boxa.test*/api/sessions) printf '%s' '[{"name":"zebra-notes","provider":"codex","running":true,"dir":"/home/u/zebra"},{"name":"Alpha","provider":"claude","running":false,"dir":"/home/u/a"},{"name":"my-ZEBRA-2","provider":"claude","running":false,"dir":"/home/u/b"}]' ;;
+  *boxa.test*/api/sessions/zebra-notes/info) printf '%s' '{"state":"agent","running":true}' ;;
+  *) printf '{}' ;;
+esac
+SH
+chmod +x "$E/mock/tmux" "$E/mock/codex" "$E/mock/claude" "$E/mock/ssh" "$E/mock/curl"
+export AMUX_T7N_LOG="$E/t7n.cmd" AMUX_T7N_SSH="$E/t7n.ssh"
+launched() { cat "$AMUX_T7N_LOG" 2>/dev/null; : > "$AMUX_T7N_LOG"; }
+o=$(A exec n1 --provider claude --dir "$E/d7n" --pwed); c=$(launched)
+has "unknown option '--pwed' — did you mean --pwd?" "$o" && has "Nothing was registered or started" "$o" && [ -z "$c" ] && [ ! -e "$S/n1.env" ] \
+  && ok "exec --pwed is refused before anything is registered, and --pwd is named" || bad "exec --pwed" "$o / $c"
+o=$(A register n1 --porvider claude); has "did you mean --provider?" "$o" && [ ! -e "$S/n1.env" ] \
+  && ok "register --porvider: refused, --provider named" || bad "register typo" "$o"
+A register n2 --provider codex --dir "$E/d7n" >/dev/null
+o=$(A start n2 --fersh --no-attach); c=$(launched)
+has "did you mean --fresh?" "$o" && [ -z "$c" ] && ok "start --fersh: refused, nothing started" || bad "start typo" "$o / $c"
+o=$(A start n2 --no-attach -- --search); c=$(launched)
+has "--search" "$c" && ! has " -- " "$c" && ok "the agent's own option goes after --, and only the option reaches it" || bad "start -- words" "$o / $c"
+o=$(A ls --compat); has "did you mean --compact?" "$o" && ok "the other commands name the closest option too (ls --compat)" || bad "ls typo" "$o"
+o=$(A strat n2); has "unknown command: strat — did you mean start?" "$o" && ok "a mistyped command names the closest one" || bad "command typo" "$o"
+o=$(A register n3 --default --noprompt --dir "$E/d7n"); has "--default has nothing to fill in" "$o" \
+  && ok "--default with no CC_DEFAULT_OPTIONS says where to set it" || bad "no preset" "$o"
+printf 'CC_DEFAULT_OPTIONS="--pwd --provider claude --model opus"\n' >> "$_dfl"
+o=$(A defaults show); has "--default: --pwd --provider claude --model opus" "$o" && ok "amux defaults show prints the preset" || bad "defaults show" "$o"
+o=$(A register n3 --default --dir "$E/d7n" </dev/null); has "no terminal to ask on" "$o" && [ ! -e "$S/n3.env" ] \
+  && ok "--default asks first; with no terminal to ask on it refuses and writes nothing" || bad "no terminal" "$o"
+o=$(A register n3 --default --noprompt --dir "$E/d7n"); i=$(A info n3)
+has "provider: claude" "$i" && has "--model opus" "$i" && ok "--default --noprompt fills in the preset" || bad "preset" "$o / $i"
+o=$(A register n4 --default --noprompt --model sonnet --dir "$E/d7n"); i=$(A info n4)
+has "--model sonnet" "$i" && ! has "opus" "$i" && ok "a typed option wins over the preset's (one --model)" || bad "override" "$o / $i"
+o=$(A register n5 --default --noprompt --provider codex --dir "$E/d7n"); i=$(A info n5)
+has "provider: codex" "$i" && ! has "opus" "$i" && ok "another --provider leaves out the preset's model" || bad "other provider" "$o / $i"
+o=$(A exec n6 --provider claude --noprompt); has "--noprompt goes with --default" "$o" && ok "--noprompt alone is refused" || bad "noprompt alone" "$o"
+printf '%s' "$FAKE_TOKEN" | run amux-config add boxa --host boxa.test --token-stdin
+: > "$AMUX_T7N_SSH"; o=$(R boxa zebra-notes); a=$(cat "$AMUX_T7N_SSH")
+has "tmux attach-session -t '=amux-zebra-notes'" "$a" && ok "amux -H <box> <name> attaches, as amux <name> does here" || bad "-H bare name" "$o / $a"
+: > "$AMUX_T7N_SSH"; o=$(R boxa 3); a=$(cat "$AMUX_T7N_SSH")
+has "'=amux-zebra-notes'" "$a" && ok "…by its row number in amux -H <box> ls" || bad "-H row number" "$o / $a"
+: > "$AMUX_T7N_SSH"; o=$(R boxa zeb); a=$(cat "$AMUX_T7N_SSH")
+has "'=amux-zebra-notes'" "$a" && ok "…or by the unique start of its name" || bad "-H prefix" "$o / $a"
+o=$(R boxa exce); has "did you mean exec?" "$o" && ok "-H: a mistyped command names the closest one" || bad "-H command typo" "$o"
+o=$(R boxa exec n9 --provider codex --porvider x); has "did you mean --provider?" "$o" && has "Nothing was registered" "$o" \
+  && ok "-H exec: a mistyped option is refused before the box is asked" || bad "-H exec typo" "$o"
+printf 'y\n' | run amux-config remove boxa
+for n in n2 n3 n4 n5; do A rm $n >/dev/null; done
+printf '%s' "$_dsave" > "$_dfl"
+rm -f "$E/mock/tmux" "$E/mock/codex" "$E/mock/claude" "$E/mock/ssh" "$AMUX_T7N_LOG" "$AMUX_T7N_SSH"; unset AMUX_T7N_LOG AMUX_T7N_SSH
 
 # ── 8. the audit actually catches things ─────────────────────────────────────
 sect "8. Audit catches planted secrets"

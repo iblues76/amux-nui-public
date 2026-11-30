@@ -2,6 +2,12 @@
 
 What changed in each release of amux-nui-public, newest first. From 0.3.0 on, every release is a git tag (`v0.3.1`) and a tarball on the [download page](https://amux.nuilab.org/download/).
 
+## 0.8.2 — 2026-11-30
+
+- **A mistyped option is caught.** `amux exec`, `register` and `start` refuse an option they do not know, before anything is registered or started, and name the closest real one: `--pwed` gets "did you mean --pwd?". Until now exec and start handed such a word to the agent. An option meant for the agent itself now goes after `--` (`amux start review -- --search`); `--continue`, `--resume` and the agent flags amux lists (`amux help flags`) still work without it. The other commands, a mistyped command (`amux strat`: did you mean start?) and the same commands through `amux -H` name the closest one too.
+- **`--default`.** `amux exec <name> --default` fills in the options that `CC_DEFAULT_OPTIONS` names in `~/.amux/defaults.env`, for example `CC_DEFAULT_OPTIONS="--pwd --provider claude --model opus"` (`amux defaults edit`; `amux defaults show` prints it). An option you type wins over the same one in the preset (`--default --account team`), and `--dir` wins over `--pwd`. A `--provider` other than the preset's leaves out its model, account and agent flags, so `--default --provider codex` starts codex with its own defaults. amux shows the whole command and asks "Are you sure you want this?" first; `--noprompt` skips the question, and with no terminal to ask on it refuses. `register` takes `--default` too, and so does `amux -H <box> exec`, which leaves out the preset's `--pwd` (pass `--dir <path on that machine>`).
+- **`amux -H <box> <name>` attaches**, as `amux <name>` does on this machine: the name, its row number in `amux -H <box> ls`, or the unique start of a name. A stopped session gets the usual "not running" message with the command to start it.
+
 ## 0.8.1 — 2026-11-28
 
 One version number from now on: the release and the amux it bundles share it, starting here. Until 0.7.9 the two were counted apart (0.7.9 bundled amux 0.9.25), so amux's own number moves back from 0.9.25 to 0.8.1. `amux version` prints the one number. Nothing else changed since 0.7.9.
