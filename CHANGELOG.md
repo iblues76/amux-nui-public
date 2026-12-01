@@ -2,6 +2,11 @@
 
 What changed in each release of amux-nui-public, newest first. From 0.3.0 on, every release is a git tag (`v0.3.1`) and a tarball on the [download page](https://amux.nuilab.org/download/).
 
+## 0.8.3 — 2026-12-01
+
+- **`amux flushdns`.** When Claude Code says it cannot reach the API and curl says "Could not resolve host" while the internet works, a resolver cache is usually holding a stale answer. `amux flushdns` flushes this machine's DNS cache; `amux flushdns <box>`, or `amux -H <box> flushdns`, flushes another machine's over ssh. The other machine needs only ssh, not amux, and can run Windows. amux flushes the cache the system actually runs: mDNSResponder on macOS (`dscacheutil -flushcache`, `killall -HUP mDNSResponder`); systemd-resolved, nscd, dnsmasq or unbound on Linux, or it says that no local cache runs; `ipconfig /flushdns` on Windows. It prints what the system resolver says for api.anthropic.com before and after, and exits 3 if the name still has no address, because then the cache was not the cause.
+- **Never `sudo amux flushdns`.** amux runs sudo on the machine itself. It tries `sudo -n` first. If a terminal is attached, it then runs a plain sudo that asks for that machine's password; over `ssh -t`, so the prompt reaches you. With no terminal, as when an agent runs it, it prints that a password is needed, tells you to run it from your terminal and exits 4, instead of waiting.
+
 ## 0.8.2 — 2026-11-30
 
 - **A mistyped option is caught.** `amux exec`, `register` and `start` refuse an option they do not know, before anything is registered or started, and name the closest real one: `--pwed` gets "did you mean --pwd?". Until now exec and start handed such a word to the agent. An option meant for the agent itself now goes after `--` (`amux start review -- --search`); `--continue`, `--resume` and the agent flags amux lists (`amux help flags`) still work without it. The other commands, a mistyped command (`amux strat`: did you mean start?) and the same commands through `amux -H` name the closest one too.

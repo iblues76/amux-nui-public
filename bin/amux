@@ -11,7 +11,7 @@ set -euo pipefail
 # The one version number: amux and this repository's release (VERSION, README and
 # CHANGELOG say the same; tools/selftest checks). amux-doctor and tools/selftest read the
 # next line with sed: keep it exactly CC_VERSION="X.Y.Z", with nothing after it.
-CC_VERSION="0.8.2"
+CC_VERSION="0.8.3"
 _RESUME_TARGET=""
 _RESUME_SKIPPED=""
 
@@ -4598,6 +4598,263 @@ cmd_subhelp() {
   printf '%s\n' "$out"
 }
 
+# ── flushdns: flush the DNS cache here or on another box ──────────────────────
+# A resolver cache that keeps a stale negative entry makes curl and Claude Code say
+# "Could not resolve host: api.anthropic.com" while the internet works and dig, asking
+# the DNS servers directly, gets an answer. On a Mac that is mDNSResponder, cleared by
+# dscacheutil -flushcache plus killall -HUP mDNSResponder.
+#   amux flushdns             this box
+#   amux flushdns <box>...    other boxes over ssh; amux -H <box> flushdns is the same.
+#                             ssh only, so any ssh alias works: a box without amux, Windows
+# _flushdns_sh is ONE POSIX sh script for macOS, Linux and the BSDs, run here or sent over
+# ssh as base64 on the command line (the box needs no amux, and its stdin stays the
+# terminal for sudo). Windows gets the PowerShell twin _flushdns_ps (ipconfig /flushdns).
+# Root: never `sudo amux flushdns` (ssh as root has neither your keys nor your aliases).
+# The script calls sudo itself on the target: sudo -n first; when sudo wants a password and
+# a terminal is attached, a plain sudo asks for that box's password (ssh -t carries the
+# prompt here); with no terminal (an agent) it says the password is needed and exits 4,
+# never waits. Exit: 0 flushed (or nothing to flush) and the name resolves · 1 a flush
+# failed or the box did not answer · 2 usage · 3 the name still has no address after the
+# flush · 4 a password is needed and no terminal is attached.
+FLUSHDNS_NAME="api.anthropic.com"
+
+cmd_flushdns() {
+  local w rc=0 r
+  for w in "$@"; do
+    case "$w" in
+      -h|--help) cmd_subhelp flushdns; return 0 ;;
+      -*)        bad_opt "amux flushdns" "$w" ;;
+    esac
+  done
+  if (( $# == 0 )); then
+    sh -c "$(_flushdns_sh)" amux-flushdns "$FLUSHDNS_NAME" "$(hostname -s 2>/dev/null || hostname)" "amux flushdns" || rc=$?
+    return $rc
+  fi
+  if (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" ]]; then
+    die "run it without sudo: amux flushdns $* (amux asks for sudo on the box itself; as root, ssh has neither your keys nor your aliases)"
+  fi
+  for w in "$@"; do
+    r=0; _flushdns_box "$w" || r=$?
+    (( r > rc )) && rc=$r
+  done
+  return $rc
+}
+
+# The ssh destination for <box>: a configured -H box's own ssh host (the first name of its
+# AMUX_SSH_HOST ladder) and user, else the word itself, an ssh alias.
+_flushdns_dest() {
+  local f="$HOME/.amux/remotes/$1.env" h="" u=""
+  if [[ -f "$f" ]]; then
+    h=$(sed -n 's/^[[:space:]]*AMUX_SSH_HOST=//p' "$f" | tail -1 | tr -d "\"'"); h=${h%% *}
+    u=$(sed -n 's/^[[:space:]]*AMUX_SSH_USER=//p' "$f" | tail -1 | tr -d "\"'")
+  fi
+  if [[ -z "$h" ]]; then printf '%s' "$1"
+  elif [[ -n "$u" ]]; then printf '%s@%s' "$u" "$h"
+  else printf '%s' "$h"; fi
+}
+
+# One other box: ask what it runs (uname; Windows PowerShell and cmd do not know the
+# word), then send it the POSIX script or the PowerShell one. A terminal here: ssh -t, so
+# sudo there can ask for that box's password. None: BatchMode, so nothing waits.
+_flushdns_box() {
+  local box="$1" dest os rc=0 s t=() o=(-o ConnectTimeout=10 -o LogLevel=ERROR)
+  if [[ ! "$box" =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]]; then
+    echo "${RED}error:${RESET} '$box' is not a box name: give its ssh alias (e.g. amux flushdns myhost)" >&2; return 2
+  fi
+  dest=$(_flushdns_dest "$box")
+  if [[ -t 0 ]]; then t=(-t); else t=(-n); o+=(-o BatchMode=yes); fi
+  os=$(ssh -n "${o[@]}" "$dest" uname -s 2>/dev/null) || rc=$?
+  if (( rc == 255 )); then
+    echo "${RED}error:${RESET} $box did not answer over ssh (ssh $dest)" >&2; return 1
+  fi
+  case "$rc:$os" in
+    0:MINGW*|0:MSYS*|0:CYGWIN*|0:Windows*) : ;;   # Windows whose ssh shell is a Unix one
+    0:*)
+      s=$(_flushdns_sh | base64 | tr -d '\n')
+      rc=0
+      ssh "${t[@]}" "${o[@]}" "$dest" "sh -c 'fd=\$(printf %s \"\$0\" | { base64 -d 2>/dev/null || base64 -D 2>/dev/null; }) && [ -n \"\$fd\" ] || { echo \"\$2: no base64 here to unpack the amux flushdns script\" >&2; exit 1; }; eval \"\$fd\"' '$s' '$FLUSHDNS_NAME' '$box' 'amux flushdns $box'" || rc=$?
+      return $rc ;;
+  esac
+  # Windows: its ssh lands in PowerShell or cmd, and both run powershell -EncodedCommand
+  s=$(_flushdns_ps "$box" | _flushdns_utf16_b64)
+  rc=0
+  ssh -n "${o[@]}" "$dest" "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $s" || rc=$?
+  (( rc == 255 )) && echo "${RED}error:${RESET} $box answered ssh, but neither uname nor powershell ran there" >&2
+  return $rc
+}
+
+# PowerShell's -EncodedCommand is base64 of UTF-16LE text
+_flushdns_utf16_b64() {
+  if command -v iconv >/dev/null 2>&1; then iconv -f UTF-8 -t UTF-16LE
+  else python3 -c 'import sys; sys.stdout.buffer.write(sys.stdin.read().encode("utf-16-le"))'
+  fi | base64 | tr -d '\n'
+}
+
+# The part that runs on the box itself: POSIX sh, for macOS, Linux and the BSDs.
+# $1 = the name to look up, $2 = what to call the box, $3 = the command that runs it again.
+_flushdns_sh() {
+  cat <<'SH'
+fd_name=$1 fd_label=$2 fd_again=$3
+PATH="$PATH:/usr/sbin:/sbin:/usr/local/sbin:/usr/local/bin"; export PATH
+fd_os=$(uname -s 2>/dev/null)
+case $fd_os in Darwin) fd_osname=macOS ;; *) fd_osname=$fd_os ;; esac
+fd_tty=0; [ -t 0 ] && fd_tty=1
+fd_needpw=0 fd_failed=0 fd_any=0 fd_quiet=1 fd_out='' fd_size=''
+
+# The addresses the system resolver gives for the name: what curl and Claude Code get.
+fd_lookup() {
+  case $fd_os in
+    Darwin) dscacheutil -q host -a name "$fd_name" 2>/dev/null |
+              awk '/^ip(v6)?_address:/ && !s[$2]++ { printf "%s%s", (n++ ? " " : ""), $2 }' ;;
+    *) { getent ahosts "$fd_name" 2>/dev/null || getent hosts "$fd_name" 2>/dev/null; } |
+         awk '!s[$1]++ { printf "%s%s", (n++ ? " " : ""), $1 }' ;;
+  esac
+}
+fd_canlook() { [ "$fd_os" = Darwin ] || command -v getent >/dev/null 2>&1; }
+fd_show() {
+  if [ -n "$1" ]; then printf '%s' "$1"
+  elif fd_canlook; then printf '(no address)'
+  else printf '(cannot tell: no getent here)'; fi
+}
+fd_running() {
+  if command -v pgrep >/dev/null 2>&1; then pgrep -x "$1" >/dev/null 2>&1; return; fi
+  ps -A -o comm= 2>/dev/null | awk -v n="$1" '{ sub(/.*\//, "") } $0 == n { f = 1 } END { exit !f }'
+}
+# Run "$@" as root, its output kept in fd_out. sudo -n first; when sudo wants a password,
+# a plain sudo asks for it, but only with a terminal attached. Without one: fd_needpw=1
+# and return 4, never a prompt that nobody can answer.
+fd_root() {
+  if [ "$(id -u)" = 0 ]; then fd_out=$("$@" 2>&1); return; fi
+  if ! command -v sudo >/dev/null 2>&1; then fd_out="this needs root, and sudo is not installed on $fd_label"; return 1; fi
+  fd_out=$(LC_ALL=C sudo -n "$@" 2>&1) && return 0
+  fd_rc=$?
+  case $fd_out in
+    *"password is required"*|*"terminal is required"*|*"no tty present"*) ;;
+    *) return $fd_rc ;;
+  esac
+  if [ "$fd_tty" = 0 ]; then fd_needpw=1; return 4; fi
+  fd_out=''
+  sudo -p "[sudo] password for %u on $fd_label: " "$@"
+}
+fd_ok()   { echo "  flushed: $*"; }
+fd_fail() {
+  fd_failed=1; echo "  could not flush $1:"
+  [ -z "$fd_out" ] || printf '%s\n' "$fd_out" | sed 's/^/      /'
+}
+fd_restart() {
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then fd_root systemctl restart "$1"
+  elif command -v service >/dev/null 2>&1; then fd_root service "$1" restart
+  elif [ -x "/etc/init.d/$1" ]; then fd_root "/etc/init.d/$1" restart
+  else fd_out="no way to restart $1 here"; return 1; fi
+}
+# systemd-resolved's cache size into fd_size, when it can be read without asking anyone
+fd_cache_size() {
+  fd_size='' fd_st=$(resolvectl --no-ask-password statistics 2>/dev/null)
+  if [ -z "$fd_st" ] && [ "$fd_quiet" = 1 ] && [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1; then
+    fd_st=$(LC_ALL=C sudo -n resolvectl statistics 2>/dev/null) || fd_quiet=0
+  fi
+  fd_size=$(printf '%s\n' "$fd_st" | awk -F: '/Current Cache Size/ { gsub(/[^0-9]/, "", $2); print $2; exit }')
+}
+fd_flush_resolved() {
+  if command -v resolvectl >/dev/null 2>&1; then
+    fd_how="resolvectl flush-caches"
+    resolvectl --no-ask-password flush-caches >/dev/null 2>&1 || fd_root resolvectl flush-caches
+  else
+    fd_how="systemd-resolve --flush-caches"; fd_root systemd-resolve --flush-caches
+  fi
+}
+
+fd_before=$(fd_lookup)
+echo "$fd_label ($fd_osname): flushing the DNS cache"
+echo "  before:  $fd_name -> $(fd_show "$fd_before")"
+case $fd_os in
+  Darwin)
+    fd_any=1
+    if fd_root dscacheutil -flushcache && fd_root killall -HUP mDNSResponder; then
+      fd_ok "the macOS resolver cache (dscacheutil -flushcache, killall -HUP mDNSResponder)"
+    elif [ "$fd_needpw" = 0 ]; then fd_fail "the macOS resolver cache"; fi ;;
+  *)
+    if { command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null; } ||
+       fd_running systemd-resolve; then
+      fd_any=1; fd_cache_size; fd_cb=$fd_size
+      if fd_flush_resolved; then
+        fd_cache_size
+        if [ -n "$fd_cb" ] && [ -n "$fd_size" ]; then fd_ok "systemd-resolved ($fd_how; cache $fd_cb -> $fd_size entries)"
+        else fd_ok "systemd-resolved ($fd_how)"; fi
+      elif [ "$fd_needpw" = 0 ]; then fd_fail "systemd-resolved ($fd_how)"; fi
+    fi
+    if [ "$fd_needpw" = 0 ] && fd_running nscd; then
+      fd_any=1
+      if fd_root nscd -i hosts; then fd_ok "nscd (nscd -i hosts)"
+      elif [ "$fd_needpw" = 0 ] && fd_restart nscd; then fd_ok "nscd (restarted)"
+      elif [ "$fd_needpw" = 0 ]; then fd_fail nscd; fi
+    fi
+    if [ "$fd_needpw" = 0 ] && fd_running dnsmasq; then
+      fd_any=1
+      if fd_root pkill -HUP -x dnsmasq || { [ "$fd_needpw" = 0 ] && fd_root killall -HUP dnsmasq; }; then
+        fd_ok "dnsmasq (SIGHUP, which clears its cache)"
+      elif [ "$fd_needpw" = 0 ]; then fd_fail dnsmasq; fi
+    fi
+    for fd_u in unbound local-unbound; do
+      { [ "$fd_needpw" = 0 ] && fd_running "$fd_u"; } || continue
+      fd_any=1
+      if [ "$fd_u" = unbound ]; then fd_c=unbound-control fd_s=unbound; else fd_c=local-unbound-control fd_s=local_unbound; fi
+      if command -v "$fd_c" >/dev/null 2>&1 && fd_root "$fd_c" flush_zone .; then fd_ok "$fd_u ($fd_c flush_zone .)"
+      elif [ "$fd_needpw" = 0 ] && fd_restart "$fd_s"; then fd_ok "$fd_u (restarted; $fd_c could not flush it)"
+      elif [ "$fd_needpw" = 0 ]; then fd_fail "$fd_u"; fi
+    done
+    if [ "$fd_any" = 0 ]; then
+      echo "  nothing to flush: no local DNS cache runs on $fd_label (no systemd-resolved, nscd, dnsmasq or unbound)"
+    fi ;;
+esac
+if [ "$fd_needpw" = 1 ]; then
+  echo "  password needed on $fd_label: sudo asks for one there, and no terminal is attached to type it."
+  echo "  Run it from your terminal: $fd_again"
+  exit 4
+fi
+fd_after=$fd_before
+if [ "$fd_any" = 1 ]; then
+  fd_after=$(fd_lookup)
+  echo "  after:   $fd_name -> $(fd_show "$fd_after")"
+fi
+[ "$fd_failed" = 0 ] || exit 1
+if [ -z "$fd_after" ] && fd_canlook; then
+  echo "  $fd_name still has no address on $fd_label: the cache is not the cause (DNS does not answer, or the network is down)"
+  exit 3
+fi
+exit 0
+SH
+}
+
+# The Windows twin of _flushdns_sh, for powershell -EncodedCommand. $1 = what to call the box.
+_flushdns_ps() {
+  sed -e "s/@NAME@/$FLUSHDNS_NAME/g" -e "s/@LABEL@/$1/g" <<'PS'
+$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'
+$name = '@NAME@'; $label = '@LABEL@'
+function Addrs { $a = @(Resolve-DnsName -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress } | ForEach-Object { [string]$_.IPAddress } | Select-Object -Unique); $a -join ' ' }
+function Show($s) { if ($s) { $s } else { '(no address)' } }
+function Size { @(Get-DnsClientCache -ErrorAction SilentlyContinue).Count }
+$before = Addrs
+"$label (Windows): flushing the DNS cache"
+"  before:  $name -> $(Show $before)"
+$cb = Size
+$out = (ipconfig /flushdns 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) {
+  "  could not flush the Windows DNS client cache (ipconfig /flushdns):"
+  "      $out"
+  if ($out -match 'elevation') { "  it needs an administrator (elevated) session on $label" }
+  exit 1
+}
+$ca = Size
+$kept = ''; if ($ca -gt 0) { $kept = ': the hosts-file ones stay' }
+"  flushed: the Windows DNS client cache (ipconfig /flushdns; cache $cb -> $ca entries$kept)"
+$after = Addrs
+"  after:   $name -> $(Show $after)"
+if (-not $after) { "  $name still has no address on $label`: the cache is not the cause (DNS does not answer, or the network is down)"; exit 3 }
+exit 0
+PS
+}
+
 # ── models: what each agent accepts for --model (2026-10-03) ─────────────────
 # `amux models` lists every provider; `amux models <provider>` just one. The
 # default amux would use is marked *. Sources: claude = Claude Code's aliases +
@@ -4849,6 +5106,11 @@ ${BOLD}Info:${RESET}
   amux info <name> [--porcelain | --json]   Session config details (one line / the box's JSON object)
   amux info --dir <folder>       The sessions registered for a folder (--porcelain: one line each, for scripts)
   amux origin [<name>] [--host]  Box/user/lane you last attached FROM (key=value; inside a session = this one)
+  amux flushdns [<box>...]       Flush the DNS cache here, or on <box> over ssh (macOS, Linux, Windows), and show
+                                 what the system resolver says for api.anthropic.com before and after: for "Could
+                                 not resolve host" while the internet works. Never sudo amux flushdns: it runs sudo
+                                 on the box itself (sudo -n, else it asks for that box's password; with no terminal
+                                 attached it says so and exits 4). The same: -H <box> flushdns
   amux models [provider]         Models each agent accepts for --model (default marked *)
   amux defaults [show|edit|reset] Global default flags
   amux version                   Print the version: the amux program, then this release
@@ -4898,6 +5160,8 @@ ${BOLD}Another box (remote):${RESET}
                                  -H must come FIRST; everything after the box is passed through untouched.
                                  Only --mosh / --cc / --plain may lead it: amux --mosh -H myhost exec …
                                  --mosh (or AMUX_MOSH=1): attach over mosh instead of ssh — for laggy links
+  amux -H <box> flushdns         Flush <box>'s DNS cache (== amux flushdns <box>): ssh only, so any ssh alias
+                                 works, a box without amux or a Windows box too
   amux -A | -ALL                 Every box at once (== amux-all): only boxes WITH sessions, busiest
                                  first; empty/offline boxes are named on one line at the bottom
   amux -A --showall              ...and give every empty/offline box its own block too
@@ -5181,6 +5445,7 @@ ${BOLD}Examples:${RESET}
   amux -H box1 exec api --provider claude --dir ~/Dev/myapp
   amux -H box1 send api "run the tests"
   amux --mosh -H box1 attach api         # attach over mosh on a slow link (or AMUX_MOSH=1)
+  amux flushdns box1                     # "Could not resolve host" while the internet works: flush box1's DNS cache
   amux -A                                # every box, busiest first
   amux -A -v                             # ...with verbose rows
 
@@ -5259,6 +5524,7 @@ color colors colour|session:@palette|--reroll --mode|show or pin a session tab a
 recolor|sessions||repaint the open tabs of running sessions
 info|session|--dir --porcelain --json|session details
 origin|session|--host|where the session was last attached from
+flushdns|box||flush the DNS cache here or on a box (macOS, Linux, Windows)
 offload|words:session run put get fetch box redirect version|-H -b -y --no-handoff --handoff-wait --name --no-attach|move (transfer) work to another machine (the offload tool)
 defaults config|words:show edit reset||show or set defaults
 start-all|-|-n --dry-run|start every registered session
@@ -5290,6 +5556,7 @@ provider|session:claude codex gemini opencode iterm2 agy|--provider|show or chan
 account acct|session:P T X personal team team2|--account|show or change the subscription a session bills to
 model|session||show or change a session model (restarts a running session)
 full-access|session:on off||show or set full access (restarts a running session)
+flushdns|-||flush the box DNS cache over ssh
 url|-||print the box server URL
 curl|-||raw authenticated GET against the box API
 box resolve|-||the configured box name this spelling resolves to
@@ -5750,6 +6017,16 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
       [[ -n "${1:-}" && "${1:-}" != -* ]] || usage_die "amux -H $_rbox up <name> [flags]"
       AMUX_PROG="amux up" exec amux-up "$_rbox" "$@"
     fi
+    # `amux -H <box> flushdns` == `amux flushdns <box>`: ssh only, no amux server, so it
+    # is done here, and any ssh alias works (a Windows box too)
+    if [[ "${1:-}" == flushdns ]]; then
+      shift
+      case "${1:-}" in
+        "")        cmd_flushdns "$_rbox"; exit $? ;;
+        -h|--help) cmd_subhelp flushdns; exit 0 ;;
+        *)         usage_die "amux -H $_rbox flushdns   (or: amux flushdns <box> [<box>...])" ;;
+      esac
+    fi
     AMUX_PROG="amux -H" exec amux-remote "$_rbox" "$@"
   fi
 
@@ -5819,6 +6096,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
     info)             shift; cmd_info "$@" ;;
     offload)          shift; cmd_offload "$@" ;;
     origin)           shift; cmd_origin "$@" ;;
+    flushdns)         shift; cmd_flushdns "$@" ;;
     models)           shift; cmd_models "$@" ;;
     model)            shift; cmd_model "$@" ;;
     pin)              shift; cmd_pin "$@" ;;

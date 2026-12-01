@@ -37,6 +37,8 @@
 #   7n. an option amux does not know is refused, with the closest one named; the
 #       agent's own options after --; --default from ~/.amux/defaults.env; and
 #       amux -H <box> <name> attaching
+#   7o. amux flushdns: the cache each system runs, the address before and after, sudo
+#       on the box (asks only with a terminal), another box over ssh, Windows
 #   8. the audit catches a planted secret
 #
 # Usage:
@@ -1515,6 +1517,164 @@ printf 'y\n' | run amux-config remove boxa
 for n in n2 n3 n4 n5; do A rm $n >/dev/null; done
 printf '%s' "$_dsave" > "$_dfl"
 rm -f "$E/mock/tmux" "$E/mock/codex" "$E/mock/claude" "$E/mock/ssh" "$AMUX_T7N_LOG" "$AMUX_T7N_SSH"; unset AMUX_T7N_LOG AMUX_T7N_SSH
+
+# ── 7o. amux flushdns ─────────────────────────────────────────────────────────
+# Every command a flush could run is a stand-in here (sudo, resolvectl, dscacheutil,
+# killall, pkill, nscd, unbound-control, systemctl, ssh), so nothing real is flushed.
+sect "7o. amux flushdns: the cache it finds, before and after, sudo on the box, ssh, Windows"
+F="$E/fdmock"; export AMUX_T7O_LOG="$E/fdlog"; mkdir -p "$F" "$AMUX_T7O_LOG"
+fdmk() { cat > "$F/$1"; chmod +x "$F/$1"; }
+fdmk uname <<'SH'
+#!/bin/sh
+os=$T7O_OS; [ -n "$os" ] || os=Linux
+if [ "$1" = -s ]; then echo "$os"; exit 0; fi
+for u in /usr/bin/uname /bin/uname; do [ -x "$u" ] && exec "$u" "$@"; done
+SH
+printf '#!/bin/sh\necho testhost\n' > "$F/hostname"; chmod +x "$F/hostname"
+fdmk sudo <<'SH'
+#!/bin/sh
+mode=$T7O_SUDO; [ -n "$mode" ] || mode=ok
+if [ "$1" = -n ]; then shift
+  echo "-n $*" >> "$AMUX_T7O_LOG/sudo.log"
+  if [ "$mode" = pw ] && [ ! -f "$AMUX_T7O_LOG/sudo.ts" ]; then echo "sudo: a password is required" >&2; exit 1; fi
+  exec "$@"
+fi
+p="Password:"; if [ "$1" = -p ]; then p=$2; shift 2; fi
+echo "ask $*" >> "$AMUX_T7O_LOG/sudo.log"
+printf '%s' "$p" | sed "s/%u/$(id -un)/" > /dev/tty
+read -r answer < /dev/tty
+[ "$answer" = letmein ] || { echo "sudo: 1 incorrect password attempt" >&2; exit 1; }
+touch "$AMUX_T7O_LOG/sudo.ts"; exec "$@"
+SH
+fdmk resolvectl <<'SH'
+#!/bin/sh
+pk=$T7O_POLKIT; [ -n "$pk" ] || pk=deny
+case "$*" in
+  "--no-ask-password flush-caches") [ "$pk" = allow ] && { touch "$AMUX_T7O_LOG/flushed"; exit 0; }
+                                    echo "Failed to flush caches: Access denied" >&2; exit 1 ;;
+  "flush-caches") touch "$AMUX_T7O_LOG/flushed"; exit 0 ;;
+  "--no-ask-password statistics") exit 1 ;;
+  statistics) n=42; [ -f "$AMUX_T7O_LOG/flushed" ] && n=0; printf 'Cache\n     Current Cache Size:    %s\n' "$n" ;;
+esac
+SH
+fdmk systemctl <<'SH'
+#!/bin/sh
+st=$T7O_RESOLVED; [ -n "$st" ] || st=active
+case "$1" in is-active) [ "$st" = active ] ;; *) exit 0 ;; esac
+SH
+fdmk pgrep <<'SH'
+#!/bin/sh
+[ "$1" = -x ] && shift; case " $T7O_PROCS " in *" $1 "*) exit 0 ;; esac; exit 1
+SH
+fdmk getent <<'SH'
+#!/bin/sh
+dns=$T7O_DNS; [ -n "$dns" ] || dns=ok
+[ "$dns" = none ] && exit 2
+printf '192.0.2.10      STREAM %s\n192.0.2.10      DGRAM\n2001:db8::10    STREAM\n' "$3"
+SH
+fdmk dscacheutil <<'SH'
+#!/bin/sh
+dns=$T7O_DNS; [ -n "$dns" ] || dns=ok
+case "$1" in -flushcache) touch "$AMUX_T7O_LOG/flushed"; exit 0 ;; esac
+[ "$dns" = stale ] && [ ! -f "$AMUX_T7O_LOG/flushed" ] && exit 0
+printf 'name: %s\nip_address: 192.0.2.10\n\n' "$5"
+SH
+for c in killall pkill nscd unbound-control; do printf '#!/bin/sh\nexit 0\n' > "$F/$c"; chmod +x "$F/$c"; done
+fdmk ssh <<'SH'
+#!/usr/bin/env bash
+psrc=$T7O_PSRC; [ -n "$psrc" ] || psrc=0
+opts=(); while [[ $# -gt 0 ]]; do case "$1" in -o) opts+=("$1 $2"); shift 2 ;; -*) opts+=("$1"); shift ;; *) break ;; esac; done
+dest=$1; shift; cmd="$*"
+printf '%s|%s|%.40s\n' "$dest" "${opts[*]}" "$cmd" >> "$AMUX_T7O_LOG/ssh.log"
+case "$dest" in
+  boxd) echo "ssh: connect to host boxd port 22: Connection timed out" >&2; exit 255 ;;
+  boxw) [[ "$cmd" == "uname -s" ]] && { echo "uname : The term 'uname' is not recognized" >&2; exit 1; }
+        printf %s "${cmd##* }" | { base64 -d 2>/dev/null || base64 -D; } | iconv -f UTF-16LE -t UTF-8 > "$AMUX_T7O_LOG/ps.txt"
+        echo "boxw (Windows): flushing the DNS cache"; exit "$psrc" ;;
+esac
+[[ "$cmd" == "uname -s" ]] && { echo Linux; exit 0; }
+if [[ " ${opts[*]} " == *" -n "* ]]; then exec bash -c "$cmd" < /dev/null; fi
+exec bash -c "$cmd"
+SH
+cat > "$E/fdpty.py" <<'PY'
+import os, pty, select, signal, sys, time
+ans, cmd = sys.argv[1], sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
+out, sent, t0 = b"", False, time.time()
+while time.time() - t0 < 20:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if not r:
+        continue
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+    if not sent and b"password for" in out:
+        os.write(fd, (ans + "\n").encode()); sent = True
+else:
+    os.kill(pid, signal.SIGKILL)
+_, st = os.waitpid(pid, 0)
+sys.stdout.write(out.decode("utf-8", "replace").replace("\r", ""))
+sys.exit(st >> 8)
+PY
+fdr() { rm -f "$AMUX_T7O_LOG"/*; unset T7O_OS T7O_POLKIT T7O_SUDO T7O_RESOLVED T7O_PROCS T7O_DNS T7O_PSRC; }
+FD()  { PATH="$F:$BINDIR:$PATH" "$BINDIR/amux" "$@" </dev/null 2>&1 | plain; }
+fdlog() { cat "$AMUX_T7O_LOG/$1" 2>/dev/null; }
+
+fdr; export T7O_POLKIT=allow; o=$(FD flushdns); rc=$?
+[ $rc = 0 ] && has "testhost (Linux): flushing the DNS cache" "$o" && has "before:  api.anthropic.com -> 192.0.2.10 2001:db8::10" "$o" \
+  && has "flushed: systemd-resolved (resolvectl flush-caches; cache 42 -> 0 entries)" "$o" && has "after:   api.anthropic.com -> 192.0.2.10" "$o" \
+  && ! has "flush-caches" "$(fdlog sudo.log)" && ok "systemd-resolved: flushed (no sudo when polkit allows it), the address before and after" || bad "resolved" "$o rc=$rc"
+fdr; o=$(FD flushdns); rc=$?
+[ $rc = 0 ] && has "flushed: systemd-resolved" "$o" && has "-n resolvectl flush-caches" "$(fdlog sudo.log)" \
+  && ok "…through sudo -n when polkit says no" || bad "sudo -n" "$o rc=$rc $(fdlog sudo.log)"
+fdr; export T7O_SUDO=pw; o=$(FD flushdns); rc=$?
+[ $rc = 4 ] && has "password needed on testhost: sudo asks for one there, and no terminal is attached to type it." "$o" \
+  && has "Run it from your terminal: amux flushdns" "$o" && ! fdlog sudo.log | grep -q '^ask' \
+  && ok "sudo wants a password and no terminal is attached: says so, exit 4, nothing waits" || bad "no terminal" "$o rc=$rc"
+if command -v python3 >/dev/null 2>&1; then
+  fdr; export T7O_SUDO=pw; o=$(PATH="$F:$BINDIR:$PATH" python3 "$E/fdpty.py" letmein "$BINDIR/amux" flushdns 2>&1 | plain); rc=$?
+  [ $rc = 0 ] && has "[sudo] password for $(id -un) on testhost:" "$o" && has "flushed: systemd-resolved" "$o" \
+    && [ "$(fdlog sudo.log | grep -c '^ask')" = 1 ] && ok "…with a terminal: sudo asks once, naming the box, then flushes" || bad "terminal" "$o rc=$rc"
+fi
+fdr; export T7O_RESOLVED=inactive; o=$(FD flushdns); rc=$?
+[ $rc = 0 ] && has "nothing to flush: no local DNS cache runs on testhost (no systemd-resolved, nscd, dnsmasq or unbound)" "$o" \
+  && ! has "after:" "$o" && ok "no local cache: says so and does nothing" || bad "no cache" "$o rc=$rc"
+fdr; export T7O_RESOLVED=inactive T7O_PROCS="nscd dnsmasq unbound"; o=$(FD flushdns); rc=$?; l=$(fdlog sudo.log)
+[ $rc = 0 ] && has "flushed: nscd (nscd -i hosts)" "$o" && has "flushed: dnsmasq (SIGHUP, which clears its cache)" "$o" \
+  && has "flushed: unbound (unbound-control flush_zone .)" "$o" && has "-n pkill -HUP -x dnsmasq" "$l" \
+  && ok "nscd, dnsmasq and unbound: each flushed its own way" || bad "nscd/dnsmasq/unbound" "$o rc=$rc $l"
+fdr; export T7O_DNS=none T7O_POLKIT=allow; o=$(FD flushdns); rc=$?
+[ $rc = 3 ] && has "still has no address on testhost: the cache is not the cause" "$o" && ok "still no address after the flush: exit 3" || bad "no address" "$o rc=$rc"
+fdr; export T7O_OS=Darwin T7O_DNS=stale; o=$(FD flushdns); rc=$?; l=$(fdlog sudo.log)
+[ $rc = 0 ] && has "testhost (macOS): flushing the DNS cache" "$o" && has "before:  api.anthropic.com -> (no address)" "$o" \
+  && has "after:   api.anthropic.com -> 192.0.2.10" "$o" && has "-n dscacheutil -flushcache" "$l" && has "-n killall -HUP mDNSResponder" "$l" \
+  && ok "macOS, a stale negative entry: dscacheutil -flushcache and killall -HUP mDNSResponder bring the address back" || bad "macOS" "$o rc=$rc $l"
+fdr; export T7O_POLKIT=allow; o=$(FD flushdns boxl); rc=$?; l=$(tail -1 "$AMUX_T7O_LOG/ssh.log")
+[ $rc = 0 ] && has "boxl (Linux): flushing the DNS cache" "$o" && has "-n" "$l" && has "BatchMode=yes" "$l" && ! has "|-t" "$l" \
+  && ok "another box: the script runs there over ssh (no terminal: BatchMode, no -t)" || bad "remote" "$o rc=$rc $l"
+fdr; export T7O_SUDO=pw; o=$(FD flushdns boxl); rc=$?
+[ $rc = 4 ] && has "password needed on boxl" "$o" && has "Run it from your terminal: amux flushdns boxl" "$o" \
+  && ok "…a password needed there, no terminal: exit 4, named for that box" || bad "remote password" "$o rc=$rc"
+fdr; export T7O_POLKIT=allow; o=$(FD -H boxl flushdns); rc=$?
+[ $rc = 0 ] && has "boxl (Linux): flushing the DNS cache" "$o" && ok "amux -H <box> flushdns does the same" || bad "-H" "$o rc=$rc"
+if command -v iconv >/dev/null 2>&1; then
+  fdr; export T7O_PSRC=3; o=$(FD flushdns boxw); rc=$?; p=$(fdlog ps.txt)
+  [ $rc = 3 ] && has "ipconfig /flushdns" "$p" && has "\$label = 'boxw'" "$p" && has "Resolve-DnsName" "$p" \
+    && ok "a Windows box: PowerShell runs ipconfig /flushdns, and its exit code comes back" || bad "windows" "$o rc=$rc"
+fi
+fdr; o=$(FD flushdns boxd); rc=$?
+[ $rc = 1 ] && has "boxd did not answer over ssh" "$o" && ok "a box that does not answer: exit 1" || bad "unreachable" "$o rc=$rc"
+fdr; o=$(FD flushdns --now); rc=$?
+[ $rc = 2 ] && has "unknown option '--now'" "$o" && ok "an option it does not take: refused" || bad "option" "$o rc=$rc"
+o=$(FD flushdns -h); has "amux flushdns [<box>...]" "$o" && has "exits 4" "$o" && ok "amux flushdns -h" || bad "-h" "$o"
+o=$(FD completion spec local); has "flushdns|box||" "$o" && ok "TAB completion knows flushdns" || bad "completion" "$o"
+fdr; rm -rf "$F" "$AMUX_T7O_LOG" "$E/fdpty.py"; unset AMUX_T7O_LOG
 
 # ── 8. the audit actually catches things ─────────────────────────────────────
 sect "8. Audit catches planted secrets"

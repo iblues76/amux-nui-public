@@ -4,7 +4,7 @@ amux-nui-public is a build of [**amux**](https://github.com/mixpeek/amux) that i
 
 It is the setup that I use every day, with the personal parts taken out. It contains no machine names, accounts, addresses or credentials, so you add your own.
 
-**Version 0.8.2**. It bundles a modified amux (`bin/amux`, `bin/amux-server.py`, `bin/amux-remote`) with the same number; `amux version` prints it.
+**Version 0.8.3**. It bundles a modified amux (`bin/amux`, `bin/amux-server.py`, `bin/amux-remote`) with the same number; `amux version` prints it.
 
 It runs on **macOS** and **Linux**, and on **Windows inside WSL2**. [What you need](#what-you-need) lists what each system needs.
 
@@ -169,7 +169,7 @@ With `--agentic`, a coding agent does the search, and you ask your question in p
 
 | Command | What it does |
 |---|---|
-| [`amux`](bin/amux) | The session manager: `exec`, `start`, `stop`, `ls`, `attach`, `peek`, `send`, `account`, `provider`, `pick`, `-H <box>`, `-A`, `serve` … |
+| [`amux`](bin/amux) | The session manager: `exec`, `start`, `stop`, `ls`, `attach`, `peek`, `send`, `account`, `provider`, `pick`, `flushdns`, `-H <box>`, `-A`, `serve` … |
 | [`amux-server.py`](bin/amux-server.py) | The dashboard and REST API behind `amux serve`; also auto-resumes and watches sessions |
 | [`amux-remote`](bin/amux-remote) | Drive another machine's amux over its REST API (what `amux -H <box>` runs) |
 | [`amux-config`](bin/amux-config) | Add, test, rotate and remove the machines you drive. Tokens stay off command lines and out of shell history |
@@ -200,6 +200,8 @@ Every command prints its help with `-h`.
 **Adding a helper.** `install.sh` links every file in `bin/` into `~/.local/bin`, so a new helper is one executable file dropped into `bin/` and a re-run of `./install.sh`. Keep helpers free of secrets: they read credentials from mode-600 files at run time and never carry them.
 
 **Moving a session's work to another machine.** `amux offload <session or folder>` runs [offload](https://git.nuilab.org/f.ortega/offload), a one-file tool that ships in `bin/`: the session writes a handoff note, the folder is copied over ssh, and a new amux session with the same agent starts on the other machine and reads the note. The other machine needs amux. `amux offload -h` lists the rest (`redirect`, `run`, `put`, `get`, `fetch`).
+
+**"Could not resolve host" while the internet works.** A resolver cache that kept a stale answer makes Claude Code say it cannot reach the API. `amux flushdns` flushes this machine's DNS cache, and `amux flushdns <box>` (or `amux -H <box> flushdns`) another machine's over ssh, with no amux needed there: mDNSResponder on macOS, systemd-resolved, nscd, dnsmasq or unbound on Linux, `ipconfig /flushdns` on Windows. It shows what the system resolver says for api.anthropic.com before and after. Do not type `sudo`: amux runs sudo on that machine itself and asks for its password only when a terminal is attached; without one it says a password is needed and exits 4.
 
 ## Docs
 
