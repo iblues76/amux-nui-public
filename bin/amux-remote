@@ -725,6 +725,7 @@ cmd_start() {
     fwd+=("$_a")
   done
   _check_start_words ${fwd[@]+"${fwd[@]}"}
+  (( ${#verb[@]} == 0 )) || _own_word_r "${verb[0]}" 1 "Nothing was started"
   set -- ${fwd[@]+"${fwd[@]}"} ${verb[@]+"${verb[@]}"}
   local resp
   if [[ $# -gt 0 ]]; then
@@ -739,6 +740,11 @@ cmd_start() {
   local good="${ok%%$'\n'*}" msg="${ok#*$'\n'}"
   [[ "$good" == "1" ]] || die "$(_remote_msg "$name" "$msg")"
   echo "${GREEN}✓${RESET} ${msg:-started}"
+  # launch-only words given to a session that already runs reach nothing: say so
+  case "$msg" in
+    "already running"*|"resumed a suspended agent"*)
+      [[ $# -eq 0 ]] || echo "${YELLOW}note:${RESET} $name was already running, so this was not used: $* (it applies when the box starts the session: $ME $BOX_ARG stop $name, then start it again)" >&2 ;;
+  esac
   # ATTACH WHEN INTERACTIVE (2026-07-30: one command, not two) — consistent with local `amux start`, which already attaches.
   # Suppressed when: --no-attach, stdout is not a TTY (scripts/cron/pipes), or
   # AMUX_NO_HINT is set (a wrapper like amux-up is about to attach itself).
@@ -880,17 +886,37 @@ _load_agent_flags() {
   AGENT_BOOL_FLAGS=$(printf '%s\n' "$out" | sed -n 2p)
   START_ONCE=$(printf '%s\n' "$out" | sed -n 3p)
 }
+# One of amux's own options written as a plain word: `-- mosh` (a space after --) or
+# `mosh`. The agent would get it as a word, its first prompt when the box starts it,
+# and a session already running drops it without a word (`amux -H box1
+# start api -- mosh` attached over plain ssh). Refused, exit 2. The resume words
+# stay allowed ("continue" is a fair first prompt).
+OWN_OPTS="--fresh --no-attach --detach --provider --account --full-access --yolo --net-sandbox --full-sandbox --autoprompt --partners --no-partners --color --cc --plain --mosh --dir --pwd --desc --worktree --default --noprompt"
+_own_word_r() { # $1 = the word, $2 = 1 if it came right after --, $3 = what was not done
+  local w="$1" o
+  for o in $OWN_OPTS; do
+    [[ "--$w" == "$o" ]] || continue
+    if (( $2 )); then
+      echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: '-- $w' gives '$w' to the agent as a word (its first prompt); amux's option is $o, without the space. $3." >&2
+    else
+      echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: '$w' would go to the agent as a word (its first prompt) — did you mean $o? $3." >&2
+    fi
+    exit 2
+  done
+  return 0
+}
+
 # Strict start words (2026-11-30): exit 2 on an option start does not know, naming the
 # closest real one. In: the words to check (start's own options already taken out).
 _check_start_words() {
   _load_agent_flags
-  [[ -n "$START_ONCE" ]] || return 0
   # the box's server takes these amux options on a start, as `amux start` does
   local own_v="--provider --account" own_b="--full-access --yolo --net-sandbox --full-sandbox --autoprompt --partners --no-partners"
   local w k nv=0
   for w in "$@"; do
     if (( nv )); then nv=0; continue; fi
-    [[ $w == -* ]] || continue
+    if [[ $w != -* ]]; then _own_word_r "$w" 0 "Nothing was started"; continue; fi   # a prompt or a value
+    [[ -n "$START_ONCE" ]] || continue   # no amux here to list the agent's options: not checked
     k=${w%%=*}
     if [[ " $AGENT_VALUE_FLAGS -m $own_v " == *" $k "* ]]; then [[ $w == *=* ]] || nv=1; continue; fi
     [[ " $AGENT_BOOL_FLAGS $START_ONCE $own_b " == *" $k "* ]] && continue
@@ -984,6 +1010,7 @@ cmd_reg() {
       # After --: the agent's own words for this one launch, as typed (exec only)
       --)
         [[ "$mode" == exec ]] || { echo "${RED}error:${RESET} register stores a session's options; the agent's own words belong to one launch: $ME $BOX_ARG exec|start $name … -- <words>" >&2; exit 2; }
+        [[ -z "${2:-}" ]] || _own_word_r "$2" 1 "Nothing was registered or started"
         once+=("$@"); break ;;
       *)
         if [[ " $AGENT_VALUE_FLAGS " == *" $a "* ]]; then
@@ -1004,6 +1031,7 @@ cmd_reg() {
             _unknown_opt_r "$a" "Nothing was registered" "" --pwd
           fi
         elif [[ "$mode" == exec ]]; then
+          _own_word_r "$a" 0 "Nothing was registered or started"
           once+=("$a")          # a prompt: this launch only, as the local exec does
         else
           echo "${RED}error:${RESET} register does not know '$a' — it stores a session's options and the agent flags amux knows; a prompt or a one-launch flag belongs to: $ME $BOX_ARG exec $name … / $ME $BOX_ARG start $name …" >&2; exit 2
@@ -1644,8 +1672,15 @@ cmd_attach() {
       --color) [[ -n "${2:-}" ]] || die "--color needs a value (a palette name, #rrggbb, next, auto or none)"
                color="$2"; shift ;;
       --color=*) color="${1#--color=}" ;;
+      # `-- mosh` / a second `mosh`: the lane option with a space after -- or without its dashes
+      --)      [[ -n "${2:-}" && " --cc --plain --mosh --color " == *" --$2 "* ]] \
+                 && { echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: '-- $2' has a space after -- — did you mean --$2? Nothing was attached." >&2; exit 2; }
+               bad_opt "$1" ;;
       -*)      bad_opt "$1" ;;
-      *)       [[ -z "$name" ]] || bad_arg "$1" "it takes one session"; name="$1" ;;
+      *)       if [[ -n "$name" && " --cc --plain --mosh --color " == *" --$1 "* ]]; then
+                 echo "${RED}error:${RESET} $ME $BOX_ARG $CMD: '$1' — did you mean --$1? Nothing was attached." >&2; exit 2
+               fi
+               [[ -z "$name" ]] || bad_arg "$1" "it takes one session"; name="$1" ;;
     esac
     shift
   done

@@ -42,6 +42,8 @@
 #   7p. amux inside tmux: inside another tmux server the terminal is handed over
 #       (C-b d comes back), inside its own the client switches, and without a
 #       terminal no client moves
+#   7q. a space after -- (`-- mosh`), or an option of amux's without its dashes, is
+#       refused before anything starts; launch words a running session drops are named
 #   8. the audit catches a planted secret
 #
 # Usage:
@@ -1824,6 +1826,65 @@ rm -rf "$E/nest.py" "$E/nestmock" "$E/nestd"
 else
   printf '  (no tmux or python3 here: skipped)\n'
 fi
+
+# ── 7q. a space after -- ───────────────────────────────────────────────────────
+# After --, "mosh" is a word for the agent (its first prompt when amux starts it), and a
+# session already running drops launch words without a word: `amux -H box1 start api --
+# mosh` attached over plain ssh. A real tmux on the sandbox server, a stand-in agent, and
+# a fake box whose API is a stand-in curl that logs every request.
+sect "7q. a space after --: amux's own options as plain words are refused; unused launch words are named"
+Q="$E/dd"; mkdir -p "$Q/mock" "$Q/d"; export T7Q_LOG="$Q/requests" T7Q_MSG=started
+printf '#!/bin/sh\nexec sleep 120\n' > "$Q/mock/codex"
+cat > "$Q/mock/curl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$T7Q_LOG"
+url=""; for a in "$@"; do case "$a" in http://*|https://*) url="$a" ;; esac; done
+case "$url" in
+  */start)        printf '{"ok":true,"message":"%s"}' "$T7Q_MSG" ;;
+  */api/sessions) printf '[{"name":"x","running":true,"provider":"codex"}]' ;;
+  *)              printf '{"ok":true,"message":"done"}' ;;
+esac
+SH
+chmod +x "$Q/mock/codex" "$Q/mock/curl"
+# the real tmux and the installed amux: earlier sections put stand-ins for both on PATH
+QPATH=$(printf '%s\n' "$PATH" | tr ':' '\n' | grep -vxF -e "$MOCKBIN" -e "$E/mock" | paste -sd: -)
+QPATH="$BINDIR:$Q/mock:$QPATH"
+printf '%s' "$FAKE_TOKEN" | PATH="$QPATH" run amux-config add boxq --host 192.0.2.78 --token-stdin
+q() { o=$(PATH="$QPATH" "$@" 2>&1 </dev/null); rc=$?; }
+nreq() { if [ -f "$T7Q_LOG" ]; then wc -l < "$T7Q_LOG" | tr -d ' '; else echo 0; fi; }
+qrun() { PATH="$QPATH" tmux has-session -t "=amux-$1" 2>/dev/null; }
+if PATH="$QPATH" command -v tmux >/dev/null 2>&1; then
+  q amux register q1 --provider codex --dir "$Q/d"
+  q amux start q1 -- mosh
+  [ $rc = 2 ] && has "amux's option is --mosh, without the space" "$o" && ! qrun q1 \
+    && ok "start q1 -- mosh: refused (exit 2), --mosh named, nothing started" || bad "start -- mosh" "rc=$rc $o"
+  q amux start q1 mosh
+  [ $rc = 2 ] && has "did you mean --mosh?" "$o" && ok "start q1 mosh (no dashes): did you mean --mosh?" || bad "start mosh" "rc=$rc $o"
+  q amux exec q2 --provider codex --dir "$Q/d" -- plain
+  [ $rc = 2 ] && has "Nothing was registered or started" "$o" && [ ! -f "$CC_HOME/sessions/q2.env" ] \
+    && ok "exec q2 … -- plain: refused before registering" || bad "exec -- plain" "rc=$rc $o"
+  q amux attach q1 -- mosh
+  [ $rc = 2 ] && has "did you mean --mosh?" "$o" && ok "attach q1 -- mosh: did you mean --mosh?" || bad "attach -- mosh" "rc=$rc $o"
+  q amux start q1 --no-attach -- continue
+  [ $rc = 0 ] && qrun q1 && ok "-- continue still starts (a resume word is a fair first prompt)" || bad "-- continue" "rc=$rc $o"
+  q amux start q1 --no-attach --fresh
+  has "already running" "$o" && has "this was not used: --fresh" "$o" && ok "--fresh for a session that already runs: named as not used" || bad "note" "$o"
+  q amux start q1 --no-attach
+  has "already running" "$o" && ! has "not used" "$o" && ok "…and no note when nothing extra was given" || bad "no note" "$o"
+  n0=$(nreq); q amux -H boxq start x -- mosh
+  [ $rc = 2 ] && has "without the space" "$o" && [ "$(nreq)" = "$n0" ] && ok "amux -H <box> start x -- mosh: refused, nothing sent to the box" || bad "remote start -- mosh" "rc=$rc $o"
+  n0=$(nreq); q amux -H boxq exec y --provider codex cc
+  [ $rc = 2 ] && has "did you mean --cc?" "$o" && [ "$(nreq)" = "$n0" ] && ok "amux -H <box> exec y … cc: did you mean --cc?, nothing sent" || bad "remote exec cc" "rc=$rc $o"
+  q amux -H boxq x -- mosh
+  [ $rc = 2 ] && has "did you mean --mosh?" "$o" && ok "amux -H <box> x -- mosh (attach): did you mean --mosh?" || bad "remote attach -- mosh" "rc=$rc $o"
+  T7Q_MSG="already running"; q amux -H boxq start x --no-attach --fresh
+  has "this was not used: --fresh" "$o" && ok "a session already running on the box: --fresh named as not used" || bad "remote note" "$o"
+  PATH="$QPATH" tmux kill-session -t =amux-q1 2>/dev/null
+else
+  printf '  (no tmux here: skipped)\n'
+fi
+PATH="$QPATH" run amux-config remove boxq
+rm -rf "$Q"; unset T7Q_LOG T7Q_MSG Q QPATH
 
 # ── 8. the audit actually catches things ─────────────────────────────────────
 sect "8. Audit catches planted secrets"

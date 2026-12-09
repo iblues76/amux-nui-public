@@ -2,6 +2,11 @@
 
 What changed in each release of amux-nui-public, newest first. From 0.3.0 on, every release is a git tag (`v0.3.1`) and a tarball on the [download page](https://amux.nuilab.org/download/).
 
+## 0.8.6 — 2026-12-09
+
+- **`-- mosh` is caught.** After `--`, a word goes to the agent (it becomes its first prompt when amux starts it), so `amux -H box1 start api -- mosh` attached over plain ssh, and on a stopped session it would have sent "mosh" to the agent as a prompt. One of amux's own options written as a plain word, right after `--` or with no dashes (`mosh`, `cc`, `plain`, `fresh`, `no-attach`, …), is now refused with the option named, before anything is registered, started or sent: `start`, `exec`, `attach` and `amux up`, here and on another machine. The resume words stay allowed; `continue` is a fair first prompt.
+- **Launch words a running session cannot use are named.** Options or words that apply only when a session starts (`--fresh`, `--account`, words after `--`) used to be dropped without a word when the session was already running. amux now says they were not used.
+
 ## 0.8.5 — 2026-12-09
 
 - **amux inside another tmux works.** Run inside a tmux server of your own (`tmux -L work`, say), amux started its sessions on that server, because tmux follows `$TMUX`, and then could not attach: "sessions should be nested with care". amux now always uses its own server, the default one. `amux <name>`, `start`, `exec` and `attach` hand your terminal over: it leaves the other server and attaches to the session, and Ctrl-b d brings it back to the prompt you typed the command at. Inside amux's own server they switch your client to the session, as `amux pick` and `ccjump` already did. With no terminal, as when an agent runs `amux start` inside a session, no client moves: amux prints "not attaching" and exits 0.

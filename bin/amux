@@ -11,7 +11,7 @@ set -euo pipefail
 # The one version number: amux and this repository's release (VERSION, README and
 # CHANGELOG say the same; tools/selftest checks). amux-doctor and tools/selftest read the
 # next line with sed: keep it exactly CC_VERSION="X.Y.Z", with nothing after it.
-CC_VERSION="0.8.5"
+CC_VERSION="0.8.6"
 _RESUME_TARGET=""
 _RESUME_SKIPPED=""
 
@@ -143,6 +143,34 @@ _unknown_option() {
     echo "${RED}error:${RESET} $who: unknown option '$w'. $nd." >&2
   fi
   exit 2
+}
+# One of amux's own options written as a plain word: a space after -- (`-- mosh`) or no
+# dashes (`mosh`). The agent would get it as a word, its first prompt when amux starts
+# it, and a session already running drops it without a word: `amux -H box1 start
+# api -- mosh` attached over plain ssh. Refused, exit 2. The resume
+# words stay allowed ("continue" is a fair first prompt).
+# $1 = "amux start", $2 = the word, $3 = 1 if it came right after --, $4 = what was not
+# done, then amux's options for that command.
+_own_word() {
+  local who="$1" w="$2" dd="$3" nd="$4" o; shift 4
+  for o in "$@" $AMUX_LANE_FLAGS; do
+    case "$o" in --continue|--resume|--find) continue ;; esac
+    [[ "--$w" == "$o" ]] || continue
+    if (( dd )); then
+      echo "${RED}error:${RESET} $who: '-- $w' gives '$w' to the agent as a word (its first prompt); amux's option is $o, without the space. $nd." >&2
+    else
+      echo "${RED}error:${RESET} $who: '$w' would go to the agent as a word (its first prompt) — did you mean $o? $nd." >&2
+    fi
+    exit 2
+  done
+  return 0
+}
+# Launch-only words given to a session that already runs reach nothing: say so, rather
+# than attach as if they had worked. $1 = session; reads the caller's
+# _launch_shown (cmd_start).
+_launch_unused() {
+  (( ${#_launch_shown[@]} )) || return 0
+  echo "${YELLOW}note:${RESET} $1 was already running, so this was not used: ${_launch_shown[*]} (it applies when amux starts the session: amux stop $1, then start it again)" >&2
 }
 # A command's options, from the completion table ($1 = local | remote, $2 = the command)
 _verb_options() {
@@ -1507,6 +1535,7 @@ parse_claude_flags() {
       --)
         [[ "${_PCF_VERB:-exec}" == exec ]] \
           || die "register stores a session's options; the agent's own words belong to one launch: amux exec|start <name> … -- <words>"
+        [[ -z "${2:-}" ]] || _own_word "amux exec" "$2" 1 "Nothing was registered or started" $(_verb_options local exec)
         CC_EXTRA_ARGS+=("$@")
         break
         ;;
@@ -1535,6 +1564,7 @@ parse_claude_flags() {
       # A word that is not an option (a prompt) goes to that one launch (exec);
       # register refuses it below.
       *)
+        [[ "${_PCF_VERB:-exec}" != exec ]] || _own_word "amux exec" "$1" 0 "Nothing was registered or started" $(_verb_options local exec)
         CC_EXTRA_ARGS+=("$1")
         shift
         ;;
@@ -2280,14 +2310,17 @@ cmd_start() {
   # launch on the other Claude identity without touching the stored choice.
   local _fresh=0 _oneshot_full_access=0 _oneshot_sandbox="" _ft _acct_override="" _acct_next=0 _noattach=0
   local _f_rest=() _autoprompt=0 _color_next=0 _partners=0 _partners_once="" _f_dd=0 _f_verb=()
+  local _launch_shown=()   # what applies to a launch only: said when the session already runs
   for _ft in "$@"; do
-    # after --: the agent's own words for this launch, handed on as typed, unchecked
-    if (( _f_dd )); then _f_verb+=("$_ft"); continue; fi
-    if (( _prov_next )); then provider_override="$_ft"; _prov_next=0; continue; fi
+    # after --: the agent's own words for this launch, handed on as typed (checked below)
+    if (( _f_dd )); then _f_verb+=("$_ft"); _launch_shown+=("$_ft"); continue; fi
+    if (( _prov_next )); then provider_override="$_ft"; _prov_next=0; _launch_shown+=("$_ft"); continue; fi
     if (( _color_next )); then AMUX_COLOR_ONESHOT="$_ft"; _color_next=0; continue; fi
     if (( _acct_next )); then
+      _launch_shown+=("$_ft")
       _acct_override=$(normalize_account "$_ft"); [[ "$_acct_override" == none ]] || validate_account "$_acct_override"; _acct_next=0; continue
     fi
+    case "$_ft" in --no-attach|--detach|--mosh|--cc|--plain|--color|--color=*) ;; *) _launch_shown+=("$_ft") ;; esac
     case "$_ft" in
       --fresh) _fresh=1 ;;
       --provider) _prov_next=1 ;;
@@ -2317,7 +2350,10 @@ cmd_start() {
   while (( _si < ${#_f_rest[@]} )); do
     _sw=${_f_rest[_si]}; _sk=${_sw%%=*}; _si=$((_si+1))
     if (( _snv )); then _snv=0; continue; fi          # the value of the option before
-    [[ $_sw == -* ]] || continue                      # a prompt or a value: the agent's
+    if [[ $_sw != -* ]]; then                         # a prompt or a value: the agent's,
+      _own_word "amux start" "$_sw" 0 "Nothing was started" $(_verb_options local start)   # unless it is ours
+      continue
+    fi
     if [[ " $AMUX_AGENT_VALUE_FLAGS -m " == *" $_sk "* ]]; then
       [[ $_sw == *=* ]] || _snv=1
     elif [[ " $AMUX_AGENT_BOOL_FLAGS $AMUX_START_ONCE --dir --pwd --worktree --desc " != *" $_sk "* ]]; then
@@ -2325,6 +2361,7 @@ cmd_start() {
         $(_verb_options local start) $AMUX_START_ONCE $AMUX_LANE_FLAGS $AMUX_AGENT_VALUE_FLAGS $AMUX_AGENT_BOOL_FLAGS
     fi
   done
+  (( ${#_f_verb[@]} == 0 )) || _own_word "amux start" "${_f_verb[0]}" 1 "Nothing was started" $(_verb_options local start)
   (( _prov_next )) && die "--provider needs a value (one of: $AMUX_PROVIDERS)"
   if [[ -n "$provider_override" ]]; then
     provider_override=$(normalize_provider "$provider_override")
@@ -2476,8 +2513,9 @@ cmd_start() {
       if _resume_suspended "$tname"; then
         echo "${YELLOW}agent was suspended (Ctrl-Z)${RESET} — resumed it with fg"
       fi
-      if (( _noattach )); then echo "${YELLOW}already running:${RESET} $name"; return; fi
+      if (( _noattach )); then echo "${YELLOW}already running:${RESET} $name"; _launch_unused "$name"; return; fi
       echo "${YELLOW}already running:${RESET} $name — attaching..."
+      _launch_unused "$name"
       _attach_probed "$tname" "$name"
       return
     fi
@@ -3380,8 +3418,14 @@ cmd_attach() {
       --color)   [[ -n "${2:-}" ]] || die "--color needs a value (see: amux color palette)"; AMUX_COLOR_ONESHOT="$2"; shift ;;
       --color=*) AMUX_COLOR_ONESHOT="${1#--color=}" ;;
       --mosh|--cc|--plain) echo "amux attach: $1 is for a session on another box; '$name' is on this one — attaching here" >&2 ;;
+      # `-- mosh` / `mosh`: amux's option with a space after -- or without its dashes
+      --) [[ -n "${2:-}" && " --color $AMUX_LANE_FLAGS " == *" --$2 "* ]] \
+            && { echo "${RED}error:${RESET} amux attach: '-- $2' has a space after -- — did you mean --$2? Nothing was attached." >&2; exit 2; }
+          bad_opt "amux attach" "$1" ;;
       -*) bad_opt "amux attach" "$1" ;;
-      *)  bad_arg "amux attach" "$1" "it takes one session" ;;
+      *)  [[ " --color $AMUX_LANE_FLAGS " == *" --$1 "* ]] \
+            && { echo "${RED}error:${RESET} amux attach: '$1' — did you mean --$1? Nothing was attached." >&2; exit 2; }
+          bad_arg "amux attach" "$1" "it takes one session" ;;
     esac
     shift
   done
