@@ -11,7 +11,7 @@ set -euo pipefail
 # The one version number: amux and this repository's release (VERSION, README and
 # CHANGELOG say the same; tools/selftest checks). amux-doctor and tools/selftest read the
 # next line with sed: keep it exactly CC_VERSION="X.Y.Z", with nothing after it.
-CC_VERSION="0.8.3"
+CC_VERSION="0.8.5"
 _RESUME_TARGET=""
 _RESUME_SKIPPED=""
 
@@ -31,6 +31,20 @@ CC_HOME="${CC_HOME:-$HOME/.amux}"
 CC_SESSIONS="$CC_HOME/sessions"
 CC_DEFAULTS="$CC_HOME/defaults.env"
 CC_CODEX_DEFAULT_MODEL="gpt-6.1-sol"   # amux's codex default when no --model (2026-10-03: was gpt-5.6-sol)
+
+# ── amux's tmux server ──────────────────────────────────────────────────────
+# amux sessions live on the default tmux server. Given no -L/-S, tmux talks to the
+# server named in $TMUX, so amux run inside ANOTHER server (a personal
+# `tmux -L work`, say) started its sessions over there, then could not attach:
+# "sessions should be nested with care". When $TMUX names another
+# server, keep it for the attach (_attach_outer) and drop it from the environment,
+# so amux and everything it runs (amux-server.py too) use the default server.
+_AMUX_SOCK="${TMUX_TMPDIR:-/tmp}/tmux-$UID/default"
+AMUX_OUTER_TMUX="" AMUX_OUTER_PANE=""
+if [[ -n "${TMUX:-}" && ! "${TMUX%%,*}" -ef "$_AMUX_SOCK" ]]; then
+  AMUX_OUTER_TMUX="$TMUX" AMUX_OUTER_PANE="${TMUX_PANE:-}"
+  unset TMUX TMUX_PANE
+fi
 
 # ── Colors (disabled when not a tty or TERM is dumb) ────────────────────────
 # AMUX_FORCE_COLOR=1 forces it on under capture (amux-all captures `amux ls` to a
@@ -3298,9 +3312,26 @@ cmd_origin() {
     "$name" "$host" "$user" "$dest" "$lane" "$term" "$at" "$is_local" "$attached"
 }
 
-# tmux attach with a probe on each side; returns tmux's status.
+# tmux attach with a probe on each side; returns tmux's status. Inside tmux an
+# attach nests, which tmux refuses: inside amux's own server this client switches
+# to the session instead (as pick and ccjump do); inside another server
+# _attach_outer hands the terminal over. Neither without a terminal: an agent's
+# `amux start` in a session must not move the human's client elsewhere.
 _attach_probed() { # $1 = tmux session name, $2 = amux session name
   local rc=0
+  if [[ -n "${TMUX:-}$AMUX_OUTER_TMUX" ]] && ! [[ -t 0 && -t 1 ]]; then
+    echo "${DIM}not attaching: no terminal here (from a terminal: amux attach $2)${RESET}" >&2
+    return 0
+  fi
+  if [[ -n "$AMUX_OUTER_TMUX" ]]; then
+    _attach_outer "$1" "$2"; return
+  fi
+  if [[ -n "${TMUX:-}" ]]; then
+    _termprobe switch "local:$2"   # switching has no "after"
+    _tabcolor emit "$2" ${AMUX_COLOR_ONESHOT:+--color "$AMUX_COLOR_ONESHOT"}
+    tmux switch-client -t "=$1" || rc=$?
+    return $rc
+  fi
   _origin_local "$2"
   _termprobe before "local:$2"
   _tabcolor emit "$2" ${AMUX_COLOR_ONESHOT:+--color "$AMUX_COLOR_ONESHOT"}
@@ -3309,6 +3340,29 @@ _attach_probed() { # $1 = tmux session name, $2 = amux session name
   _termprobe after "local:$2"
   return $rc
 }
+# Inside another tmux server: tmux cannot move a client between servers, and a
+# nested attach leaves C-b to the outer tmux, so C-b d would leave the outer tmux,
+# not the session. Instead detach the outer client and run in its place an attach
+# here, then an attach of the outer session again: the terminal goes straight to
+# the session, and C-b d brings it back to the prompt where amux was typed.
+_attach_outer() { # $1 = tmux session name, $2 = amux session name
+  local sock="${AMUX_OUTER_TMUX%%,*}" tm="" ses="" cl="" pane=()
+  local outer=(command tmux -S "$sock")
+  [[ -n "$AMUX_OUTER_PANE" ]] && pane=(-t "$AMUX_OUTER_PANE")
+  tm=$(command -v tmux)
+  ses=$("${outer[@]}" display-message -p ${pane[@]+"${pane[@]}"} '#{session_name}' 2>/dev/null) || ses=""
+  # the client that just typed (most recent activity) among those showing that session
+  [[ -n "$ses" ]] && { cl=$("${outer[@]}" list-clients -t "=$ses" -F '#{client_activity} #{client_tty}' 2>/dev/null | sort -rn | head -1) || cl=""; }
+  cl="${cl#* }"
+  if [[ -z "$ses" || -z "$cl" ]]; then
+    echo "${YELLOW}inside another tmux server ($sock) with no client to hand over:${RESET} $2 is running; attach from a plain shell: amux attach $2" >&2
+    return 1
+  fi
+  _origin_local "$2"
+  echo "${DIM}inside tmux server ${sock##*/}: this terminal goes to $2 now; C-b d comes back here${RESET}"
+  "${outer[@]}" detach-client -t "$cl" -E "$(_sq "$tm") -S $(_sq "$_AMUX_SOCK") attach-session -t $(_sq "=$1"); exec $(_sq "$tm") -S $(_sq "$sock") attach-session -t $(_sq "=$ses")"
+}
+_sq() { local s="${1//\'/\'\\\'\'}"; printf "'%s'" "$s"; }   # one word, single-quoted for any sh
 
 cmd_attach() {
   local name
@@ -3876,13 +3930,8 @@ for m in re.finditer(r"(?:^|\s)(\d+) [\u25cf\u25cb\u25d0] (\S+)", sys.stdin.read
     if m.group(1)==n: print(m.group(2).rsplit(":",1)[-1]); break' "$sid")
   [[ -n "$name" ]] || die "no row $sid on ${box} — see: $( [[ $box == local ]] && echo 'amux ls -c' || echo "amux -H $box ls -c")"
   echo "${DIM}row $sid on $box → $name${RESET}"
-  if [[ "$box" == local && -n "${TMUX:-}" ]]; then
-    cmd_start "$name" --no-attach  # inside tmux an attach would nest: start, then switch
-    _termprobe switch "local:$name"
-    _tabcolor emit "$name"
-    exec tmux switch-client -t "=$(tmux_name "$name")"
-  elif [[ "$box" == local ]]; then
-    cmd_start "$name"            # attaches if running, else starts (auto-resume) + attaches
+  if [[ "$box" == local ]]; then
+    cmd_start "$name"            # attaches if running, else starts (auto-resume) + attaches; inside tmux it switches
   else
     command -v amux-up >/dev/null 2>&1 || die "pick <box> --sessionid needs amux-up on PATH"
     AMUX_PROG="amux up" exec amux-up "$box" "$name"  # start-if-needed, then attach
@@ -5052,6 +5101,8 @@ ${BOLD}Key commands:${RESET}
                                  amux does not know is refused, with the closest one named; the agent's
                                  own options go after --
   amux attach <name>             Attach to a running session (detach: Ctrl-b d); amux 3 = session #3 from ls
+                                 Inside tmux (start, exec, attach): switches this client; inside another
+                                 tmux server (tmux -L work) it hands the terminal over; Ctrl-b d comes back
   amux up [<box>] <name> [flags] Start if needed, THEN attach (== amux-up; also amux -H <box> up <name>)
   amux peek <name> [lines]       Last N lines without attaching (default: 30)
   amux send <name> <text>        Send text + Enter;  amux send <name> --keys 'C-c' sends raw keys

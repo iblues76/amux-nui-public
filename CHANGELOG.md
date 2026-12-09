@@ -2,6 +2,12 @@
 
 What changed in each release of amux-nui-public, newest first. From 0.3.0 on, every release is a git tag (`v0.3.1`) and a tarball on the [download page](https://amux.nuilab.org/download/).
 
+## 0.8.5 — 2026-12-09
+
+- **amux inside another tmux works.** Run inside a tmux server of your own (`tmux -L work`, say), amux started its sessions on that server, because tmux follows `$TMUX`, and then could not attach: "sessions should be nested with care". amux now always uses its own server, the default one. `amux <name>`, `start`, `exec` and `attach` hand your terminal over: it leaves the other server and attaches to the session, and Ctrl-b d brings it back to the prompt you typed the command at. Inside amux's own server they switch your client to the session, as `amux pick` and `ccjump` already did. With no terminal, as when an agent runs `amux start` inside a session, no client moves: amux prints "not attaching" and exits 0.
+- **No empty probe line.** When the terminal does not answer the color query (over mosh, or through another tmux), the probe around an attach still logs it but no longer prints `profile=? · text=? · bg=?`.
+- There is no 0.8.4 here: the number follows the bundled amux, and its 0.8.4 changed nothing in this repository.
+
 ## 0.8.3 — 2026-12-01
 
 - **`amux flushdns`.** When Claude Code says it cannot reach the API and curl says "Could not resolve host" while the internet works, a resolver cache is usually holding a stale answer. `amux flushdns` flushes this machine's DNS cache; `amux flushdns <box>`, or `amux -H <box> flushdns`, flushes another machine's over ssh. The other machine needs only ssh, not amux, and can run Windows. amux flushes the cache the system actually runs: mDNSResponder on macOS (`dscacheutil -flushcache`, `killall -HUP mDNSResponder`); systemd-resolved, nscd, dnsmasq or unbound on Linux, or it says that no local cache runs; `ipconfig /flushdns` on Windows. It prints what the system resolver says for api.anthropic.com before and after, and exits 3 if the name still has no address, because then the cache was not the cause.

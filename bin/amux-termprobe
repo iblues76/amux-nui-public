@@ -14,7 +14,8 @@ On a Mac it also looks the profile up in iTerm's saved settings and flags a mism
 ("≠ profile #f5c96a") — the tab is not drawing the color its profile says. iTerm reports
 colors after its own color-space adjustment (#f5c96a comes back as #eecb78), so only a
 channel difference above MISMATCH_TOLERANCE counts; amber vs cream (#ebdbb2) is ~70.
-Silent no-op when there is no terminal. AMUX_TERMPROBE=0 disables it.
+Silent no-op when there is no terminal. AMUX_TERMPROBE=0 disables it. When nothing answers
+(mosh, or a tmux in between) it logs the probe but prints no line.
 """
 import datetime, os, plistlib, re, select, socket, sys, termios, time, tty
 
@@ -117,6 +118,8 @@ def main(argv):
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     with open(LOG, "a") as f:
         f.write(" ".join(f"{k}={v!r}" if " " in str(v) else f"{k}={v}" for k, v in fields) + "\n")
+    if not (prof or t["fg"] or t["bg"]):
+        return 0          # nothing answered (mosh, or tmux in between): logged, no "?" line on screen
     note = f" \033[1;33m≠ profile {want}\033[0;2m" if mism else ""
     sys.stderr.write(f"\033[2mterm {phase}: profile={prof or '?'} · text={t['fg'] or '?'}{note}"
                      f" · bg={t['bg'] or '?'}  (amux-termprobe --log)\033[0m\n")

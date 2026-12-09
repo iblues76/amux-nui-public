@@ -39,6 +39,9 @@
 #       amux -H <box> <name> attaching
 #   7o. amux flushdns: the cache each system runs, the address before and after, sudo
 #       on the box (asks only with a terminal), another box over ssh, Windows
+#   7p. amux inside tmux: inside another tmux server the terminal is handed over
+#       (C-b d comes back), inside its own the client switches, and without a
+#       terminal no client moves
 #   8. the audit catches a planted secret
 #
 # Usage:
@@ -1675,6 +1678,152 @@ fdr; o=$(FD flushdns --now); rc=$?
 o=$(FD flushdns -h); has "amux flushdns [<box>...]" "$o" && has "exits 4" "$o" && ok "amux flushdns -h" || bad "-h" "$o"
 o=$(FD completion spec local); has "flushdns|box||" "$o" && ok "TAB completion knows flushdns" || bad "completion" "$o"
 fdr; rm -rf "$F" "$AMUX_T7O_LOG" "$E/fdpty.py"; unset AMUX_T7O_LOG
+
+# ── 7p. amux inside tmux ──────────────────────────────────────────────────────
+# A real tmux, on servers inside the sandbox (TMUX_TMPDIR above): an "outer" server
+# stands for someone's own `tmux -L work`, a pty plays the terminal, and the agent is
+# a stand-in that only sleeps. Skipped where there is no tmux.
+sect "7p. amux inside tmux: another server hands the terminal over, its own switches, no terminal moves no client"
+# the real tmux and the installed amux: earlier sections put stand-ins for both on PATH
+NEST_PATH=$(printf '%s\n' "$PATH" | tr ':' '\n' | grep -vxF -e "$MOCKBIN" -e "$E/mock" | paste -sd: -)
+NEST_PATH="$BINDIR:$NEST_PATH"
+if PATH="$NEST_PATH" command -v tmux >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+mkdir -p "$E/nestmock" "$E/nestd"
+printf '#!/bin/sh\nexec sleep 120\n' > "$E/nestmock/codex"
+printf '#!/bin/sh\ncase "$1" in --version) echo "0.60.0 (stand-in)"; exit 0 ;; esac\necho "local x nest1"\n' > "$E/nestmock/fzf"
+chmod +x "$E/nestmock/codex" "$E/nestmock/fzf"
+# ccjump puts ~/.local/bin first on its PATH (where install.sh links amux by default)
+NEST_LINKS=""
+for f in amux ccjump amux-termprobe amux-color; do
+  [ -e "$HOME/.local/bin/$f" ] || { mkdir -p "$HOME/.local/bin"; ln -s "$BINDIR/$f" "$HOME/.local/bin/$f"; NEST_LINKS="$NEST_LINKS $f"; }
+done
+[ -e "$HOME/.local/bin/fzf" ] || { cp "$E/nestmock/fzf" "$HOME/.local/bin/fzf"; NEST_LINKS="$NEST_LINKS fzf"; }
+cat > "$E/nest.py" <<'PY'
+import os, pty, select, shutil, subprocess, sys, time
+BIN, E = sys.argv[1], sys.argv[2]
+TM = shutil.which("tmux"); UID = os.getuid(); OUTER = "outer7p"
+SOCKDIR = os.path.join(os.environ["TMUX_TMPDIR"], f"tmux-{UID}")
+OUTER_SOCK, OWN_SOCK = f"{SOCKDIR}/{OUTER}", f"{SOCKDIR}/default"
+ENV = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+ENV.update(TERM="xterm-256color", NO_COLOR="1", AMUX_TERMPROBE="0", PATH=f"{E}/nestmock:" + os.environ["PATH"])
+def out(st, label, detail=""):
+    print(f"{st}|{label}|{' '.join(str(detail).split())[:300]}", flush=True)
+def ok(label, cond, detail=""): out("PASS" if cond else "FAIL", label, "" if cond else detail)
+def tm(label, *a): return subprocess.run([TM, "-L", label, *a], capture_output=True, text=True, env=ENV)
+def sessions(label): return tm(label, "list-sessions", "-F", "#{session_name}").stdout.split()
+def clients(label):
+    return [tuple(l.split()) for l in tm(label, "list-clients", "-F", "#{client_tty} #{session_name}").stdout.splitlines() if l.strip()]
+def text(label, ses): return tm(label, "capture-pane", "-p", "-J", "-S", "-200", "-t", f"={ses}:").stdout
+def amux(*a, extra=None):
+    e = dict(ENV); e.update(extra or {})
+    try:
+        r = subprocess.run(["amux", *a], capture_output=True, text=True, env=e, stdin=subprocess.DEVNULL, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "(timed out)"
+FDS, PIDS = [], []
+def drain(t):
+    end = time.time() + t
+    while time.time() < end:
+        r = select.select(FDS, [], [], 0.05)[0] if FDS else (time.sleep(0.05) or [])
+        for fd in r:
+            try: os.read(fd, 65536)
+            except OSError: FDS.remove(fd)
+def wait(cond, t=10):
+    end = time.time() + t
+    while time.time() < end:
+        drain(0.15)
+        if cond(): return True
+    return cond()
+def spawn(argv, env=None):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe(argv[0], argv, env or ENV)
+    FDS.append(fd); PIDS.append(pid)
+    return fd
+def type_in(label, ses, s):
+    tm(label, "send-keys", "-t", f"={ses}:", "-l", s); tm(label, "send-keys", "-t", f"={ses}:", "Enter")
+def on(label, ses): return lambda: any(c[1] == ses for c in clients(label))
+try:
+    for n in ("nest1", "nest2", "nest3"):
+        amux("register", n, "--provider", "codex", "--dir", f"{E}/nestd")
+    ofd = spawn([TM, "-L", OUTER, "new-session", "-A", "-s", "o", "-x", "150", "-y", "40", "/bin/sh"])
+    ok("a terminal on another tmux server", wait(on(OUTER, "o")))
+    type_in(OUTER, "o", "amux start nest1")
+    ok("amux start there: the terminal is handed to the session", wait(on("default", "amux-nest1")), clients("default"))
+    ok("…which runs on amux's own server, not the other one", "amux-nest1" in sessions("default") and sessions(OUTER) == ["o"], (sessions("default"), sessions(OUTER)))
+    ok("…and nothing is nested (the other server has no client now)", clients(OUTER) == [], clients(OUTER))
+    os.write(ofd, b"\x02d")
+    ok("C-b d comes back to the other server's prompt", wait(on(OUTER, "o")) and clients("default") == [], (clients(OUTER), clients("default")))
+    t = text(OUTER, "o")
+    ok("it said so, and tmux refused nothing", "C-b d comes back here" in t and "nested with care" not in t, t[-300:])
+    type_in(OUTER, "o", f"amux exec nest4 --provider codex --dir {E}/nestd")
+    ok("amux exec (a new session) is handed over too", wait(on("default", "amux-nest4")), (clients("default"), text(OUTER, "o")[-200:]))
+    os.write(ofd, b"\x02d"); wait(on(OUTER, "o"))
+    type_in(OUTER, "o", "ccjump local")
+    ok("ccjump picks a session and hands over the same way", wait(on("default", "amux-nest1")), (clients("default"), text(OUTER, "o")[-200:]))
+    os.write(ofd, b"\x02d")
+    ok("…and C-b d comes back", wait(on(OUTER, "o")))
+    rc, o = amux("start", "nest2", extra={"TMUX": f"{OUTER_SOCK},1,0", "TMUX_PANE": "%0"})
+    ok("no terminal (an agent) inside another server: 'not attaching', exit 0, no client moved",
+       rc == 0 and "not attaching: no terminal" in o and "amux-nest2" in sessions("default") and on(OUTER, "o")(), (rc, o, clients(OUTER)))
+    tm(OUTER, "new-session", "-d", "-s", "o2", "/bin/sh")
+    p2 = tm(OUTER, "display-message", "-p", "-t", "=o2:", "#{pane_id}").stdout.strip()
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe("amux", ["amux", "attach", "nest1"], dict(ENV, TMUX=f"{OUTER_SOCK},1,0", TMUX_PANE=p2))
+    buf, end = b"", time.time() + 10
+    while time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try: c = os.read(fd, 65536)
+            except OSError: break
+            if not c: break
+            buf += c
+    done, st = os.waitpid(pid, os.WNOHANG)
+    if not done:
+        os.kill(pid, 9); os.waitpid(pid, 0); st = 99 * 256
+    ok("a session there with no terminal attached: says so, exit 1, the other client stays",
+       os.waitstatus_to_exitcode(st) == 1 and b"no client to hand over" in buf and on(OUTER, "o")(), (st, buf[-200:]))
+    dfd = spawn([TM, "-L", "default", "new-session", "-A", "-s", "nestsh", "-x", "150", "-y", "40", "/bin/sh"])
+    wait(on("default", "nestsh"))
+    type_in("default", "nestsh", "amux attach nest1")
+    ok("inside amux's own server: amux attach switches this client", wait(on("default", "amux-nest1")), clients("default"))
+    rc, o = amux("start", "nest3", extra={"TMUX": f"{OWN_SOCK},1,0", "TMUX_PANE": "%0"})
+    ok("…and an agent's start there (no terminal) does not move it", rc == 0 and "not attaching" in o
+       and on("default", "amux-nest1")() and "amux-nest3" in sessions("default"), (rc, o, clients("default")))
+    os.write(dfd, b"\x02d")
+    def probe(prof):
+        pid, fd = pty.fork()
+        if pid == 0:
+            e = dict(ENV, ITERM_PROFILE=prof); e.pop("AMUX_TERMPROBE", None)
+            os.execvpe(f"{BIN}/amux-termprobe", [f"{BIN}/amux-termprobe", "before", "x:y"], e)
+        b = b""
+        while select.select([fd], [], [], 3)[0]:
+            try: c = os.read(fd, 65536)
+            except OSError: break
+            if not c: break
+            b += c
+        os.waitpid(pid, 0)
+        return b.decode("utf-8", "replace")
+    a, b = probe(""), probe("Demo")
+    ok("amux-termprobe: no 'profile=?' line when nothing answers; a known profile still shows",
+       "term before" not in a and "term before: profile=Demo" in b, (a[-120:], b[-120:]))
+finally:
+    subprocess.run([TM, "-S", OUTER_SOCK, "kill-server"], capture_output=True, env=ENV)
+    for s in ("amux-nest1", "amux-nest2", "amux-nest3", "amux-nest4", "nestsh"):
+        tm("default", "kill-session", "-t", f"={s}")
+    for p in PIDS:
+        try: os.waitpid(p, os.WNOHANG)
+        except ChildProcessError: pass
+PY
+while IFS='|' read -r st label detail; do
+  case "$st" in PASS) ok "$label" ;; FAIL) bad "$label" "$detail" ;; *) bad "7p helper said: $st $label" ;; esac
+done < <(PATH="$NEST_PATH" python3 "$E/nest.py" "$BINDIR" "$E" 2>&1)
+for f in $NEST_LINKS; do rm -f "$HOME/.local/bin/$f"; done
+rm -rf "$E/nest.py" "$E/nestmock" "$E/nestd"
+else
+  printf '  (no tmux or python3 here: skipped)\n'
+fi
 
 # ── 8. the audit actually catches things ─────────────────────────────────────
 sect "8. Audit catches planted secrets"

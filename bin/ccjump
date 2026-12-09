@@ -441,7 +441,11 @@ esac
 case "$loc" in @*) exec "$SELF" "${loc#@}" ;; esac
 # A stopped (○) row is started first, so every row is pickable (2026-09-28).
 if [ "$loc" = local ]; then
-  if [ -n "${TMUX:-}" ]; then
+  if [ -n "${TMUX:-}" ] && ! [ "${TMUX%%,*}" -ef "${TMUX_TMPDIR:-/tmp}/tmux-$UID/default" ]; then
+    # inside ANOTHER tmux server (tmux -L work): switch-client cannot reach amux's,
+    # so amux hands the terminal over itself (fzf's become() leaves stdin on a pipe)
+    exec "$AMUX" start "$name" </dev/tty
+  elif [ -n "${TMUX:-}" ]; then
     # inside tmux an attach would nest: make sure it runs, then switch this client to it
     "$AMUX" start "$name" --no-attach || exit $?
     # switching clients has no "after": probe once (amux attach / amux-remote probe themselves)
