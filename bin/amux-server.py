@@ -6462,6 +6462,56 @@ def _detect_claude_status(raw_output: str) -> str:
     return ""
 
 
+def _session_use_map() -> dict:
+    """When you last USED each session, by tmux session name: the latest of its last
+    recorded attach (~/.amux/origins/<name>, written on every amux attach, here or
+    from another box), tmux's own last-attached time, and the last keystroke of a
+    client on it right now. Also how many clients are on it now, and where the last
+    attach came from. `amux recent` lists sessions by this."""
+    import datetime as _dt
+    out = {}
+    def _run(fmt, what):
+        try:
+            r = subprocess.run(["tmux", what, "-F", fmt], capture_output=True, text=True, timeout=5)
+            return r.stdout.splitlines() if r.returncode == 0 else []
+        except Exception:
+            return []
+    def _int(v):
+        try:
+            return int(v or 0)
+        except ValueError:
+            return 0
+    for line in _run("#{session_name}\t#{session_attached}\t#{session_last_attached}", "list-sessions"):
+        p = line.split("\t")
+        if len(p) == 3:
+            out[p[0]] = {"used_at": _int(p[2]), "attached": _int(p[1]), "origin": "", "origin_lane": ""}
+    for line in _run("#{client_session}\t#{client_activity}", "list-clients"):
+        p = line.split("\t")
+        if len(p) == 2 and p[0] in out:
+            out[p[0]]["used_at"] = max(out[p[0]]["used_at"], _int(p[1]))
+    od = CC_HOME / "origins"
+    if od.is_dir():
+        for f in od.iterdir():
+            kv = {}
+            try:
+                for ln in f.read_text(errors="replace").splitlines()[:12]:
+                    k, _, v = ln.partition("=")
+                    kv[k.strip()] = v.strip()
+            except OSError:
+                continue
+            try:
+                at = int(_dt.datetime.strptime(kv.get("at", ""), "%Y-%m-%dT%H:%M:%SZ")
+                         .replace(tzinfo=_dt.timezone.utc).timestamp())
+            except ValueError:
+                at = 0
+            e = out.setdefault(tmux_name(f.name), {"used_at": 0, "attached": 0, "origin": "", "origin_lane": ""})
+            e["used_at"] = max(e["used_at"], at)
+            host, user = kv.get("host", ""), kv.get("user", "")
+            e["origin"] = (user + "@" + host) if (user and host) else host
+            e["origin_lane"] = kv.get("lane", "")
+    return out
+
+
 def _tmux_info_map() -> dict:
     """Get activity, creation time, and pane title for all tmux sessions."""
     result = {}
@@ -6768,6 +6818,7 @@ def list_sessions() -> list:
     if not CC_SESSIONS.is_dir():
         return sessions
     tmux_info = _tmux_info_map()
+    _use = _session_use_map()
     # Pre-compute which sessions are running and batch-capture their panes
     env_files = [f for f in sorted(CC_SESSIONS.glob("*.env")) if not _is_session_blocked(f.stem)]
     # "row" = the number `amux ls` on this machine shows for the session: its place
@@ -6920,6 +6971,10 @@ def list_sessions() -> list:
             "preview": preview,
             "preview_lines": preview_lines,
             "last_activity": last_activity,
+            "used_at": _use.get(tmux_name(name), {}).get("used_at", 0),
+            "attached": _use.get(tmux_name(name), {}).get("attached", 0) if running else 0,
+            "origin": _use.get(tmux_name(name), {}).get("origin", ""),
+            "origin_lane": _use.get(tmux_name(name), {}).get("origin_lane", ""),
             "active_model": active_model,
             "session_created": session_created,
             "task_time": task_time,

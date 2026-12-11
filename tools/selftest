@@ -44,6 +44,8 @@
 #       terminal no client moves
 #   7q. a space after -- (`-- mosh`), or an option of amux's without its dashes, is
 #       refused before anything starts; launch words a running session drops are named
+#   7r. amux recent: the sessions used last, newest first, here, on a box and on every
+#       box in one list; a box whose amux is too old to say is named
 #   8. the audit catches a planted secret
 #
 # Usage:
@@ -1885,6 +1887,53 @@ else
 fi
 PATH="$QPATH" run amux-config remove boxq
 rm -rf "$Q"; unset T7Q_LOG T7Q_MSG Q QPATH
+
+# ── 7r. amux recent ────────────────────────────────────────────────────────────
+# Last attach times come from ~/.amux/origins/<name> (written on every attach); another
+# box answers through its API, whose session rows carry used_at. A fake box whose API is
+# a stand-in curl; T7R_OLD=1 makes it answer like an older amux, without used_at.
+sect "7r. amux recent: the sessions used last, newest first, here and on other boxes"
+R="$E/recent"; mkdir -p "$R/mock" "$R/d"
+cat > "$R/mock/curl" <<'SH'
+#!/usr/bin/env bash
+now=$(date +%s)
+if [ "${T7R_OLD:-0}" = 1 ]; then printf '[{"name":"x","running":true,"provider":"codex","row":1}]'
+else printf '[{"name":"bx-old","running":false,"provider":"codex","row":1,"used_at":%s,"attached":0},{"name":"bx-now","running":true,"provider":"codex","row":2,"used_at":%s,"attached":1,"origin":"me@laptop","origin_lane":"mosh"},{"name":"bx-never","running":false,"provider":"codex","row":3,"used_at":0,"attached":0}]' $((now-900000)) $((now-20))
+fi
+SH
+chmod +x "$R/mock/curl"
+RPATH=$(printf '%s\n' "$PATH" | tr ':' '\n' | grep -vxF -e "$MOCKBIN" -e "$E/mock" | paste -sd: -)
+RPATH="$BINDIR:$R/mock:$RPATH"
+r() { o=$(PATH="$RPATH" NO_COLOR=1 "$@" 2>&1 </dev/null); rc=$?; }
+ago() { python3 -c 'import sys,time; print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()-int(sys.argv[1]))))' "$1"; }
+for n in r-old r-new r-never; do PATH="$RPATH" run amux register "$n" --provider codex --dir "$R/d"; done
+mkdir -p "$CC_HOME/origins"
+printf 'host=desk\nuser=me\nlane=local\nterm=x\nat=%s\n' "$(ago 7200)" > "$CC_HOME/origins/r-old"
+printf 'host=laptop\nuser=me\nlane=ssh\nterm=x\nat=%s\n' "$(ago 300)" > "$CC_HOME/origins/r-new"
+# earlier sections attached sessions of their own: compare positions, not fixed lines
+at() { printf '%s\n' "$o" | grep -n -- "$1" | head -1 | cut -d: -f1; }
+r amux recent
+ln=$(printf '%s\n' "$o" | grep -- "cx:r-new")
+[ $rc = 0 ] && [ -n "$(at cx:r-new)" ] && [ -n "$(at cx:r-old)" ] && [ "$(at cx:r-new)" -lt "$(at cx:r-old)" ] \
+  && has "5m ago" "$ln" && has "laptop · ssh" "$ln" && has "2h ago" "$(printf '%s\n' "$o" | grep -- cx:r-old)" \
+  && ok "amux recent: newest first, with when and where from" || bad "recent order" "rc=$rc $o"
+! has "r-never" "$o" && ok "…a session never attached to is left out" || bad "never attached listed" "$o"
+r amux recent 2
+[ "$(printf '%s\n' "$o" | grep -c ' ago ')" = 2 ] && ok "amux recent 2: only the last two" || bad "recent 2" "$o"
+printf '%s' "$FAKE_TOKEN" | PATH="$RPATH" run amux-config add boxr --host 192.0.2.79 --token-stdin
+r amux -H boxr recent
+first=$(printf '%s\n' "$o" | sed -n 2p)
+[ $rc = 0 ] && has "bx-now" "$first" && has "now" "$first" && has "laptop · mosh" "$first" && ! has "bx-never" "$o" \
+  && ok "amux -H <box> recent: the box's own list, the session typed in now first" || bad "remote recent" "rc=$rc $o"
+r amux recent --all
+l2=$(printf '%s\n' "$o" | grep -- cx:bx-now)
+has "boxr" "$l2" && has "now" "$l2" && [ "$(at cx:r-new)" -lt "$(at cx:r-old)" ] && [ "$(at cx:r-old)" -lt "$(at cx:bx-old)" ] \
+  && ok "amux recent --all: every box in one list, by time" || bad "recent --all" "$o"
+export T7R_OLD=1; r amux recent --all; unset T7R_OLD
+has "boxr: its amux is older" "$o" && has "r-new" "$o" && ok "…a box whose amux is too old to say is named, the rest still listed" || bad "old box note" "$o"
+PATH="$RPATH" run amux-config remove boxr
+for n in r-old r-new r-never; do PATH="$RPATH" run amux rm "$n"; done
+rm -f "$CC_HOME/origins/r-old" "$CC_HOME/origins/r-new"; rm -rf "$R"; unset R RPATH
 
 # ── 8. the audit actually catches things ─────────────────────────────────────
 sect "8. Audit catches planted secrets"

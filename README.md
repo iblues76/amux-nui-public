@@ -4,7 +4,7 @@ amux-nui-public is a build of [**amux**](https://github.com/mixpeek/amux) that i
 
 It is the setup that I use every day, with the personal parts taken out. It contains no machine names, accounts, addresses or credentials, so you add your own.
 
-**Version 0.8.6**. It bundles a modified amux (`bin/amux`, `bin/amux-server.py`, `bin/amux-remote`) with the same number; `amux version` prints it.
+**Version 0.8.7**. It bundles a modified amux (`bin/amux`, `bin/amux-server.py`, `bin/amux-remote`) with the same number; `amux version` prints it.
 
 It runs on **macOS** and **Linux**, and on **Windows inside WSL2**. [What you need](#what-you-need) lists what each system needs.
 
@@ -156,6 +156,14 @@ amux search --sessions --regex '^web-[0-9]+$'   # a regular expression; -s match
 ```
 
 It reads no conversations, so it answers in about a second. Machines with no match, and machines that did not answer, are named on one line each. `amux <row>` opens a match on this machine, and `amux up <machine> <name>` opens one on another machine.
+
+`amux recent` lists the sessions you used last, newest first. "Used" means you attached to the session, or typed in it while attached, so the one you are typing in comes first, marked `now`:
+
+```sh
+amux recent              # the last 10 on this machine
+amux recent 20 --all     # the last 20 on every machine you drive, in one list
+amux recent 5 laptop     # the last 5 on one machine (the same: amux -H laptop recent 5)
+```
 
 To search a group of machines, put `CORE="laptop desk"` and `MAIN="laptop desk server"` in `~/.amux/search-groups.conf` (machine names or ssh aliases), then use `--corefleet` or `--mainfleet`. MAIN always includes CORE. `--fleetall` (or `--fleet`) means every machine. Results print machine by machine as each one answers.
 

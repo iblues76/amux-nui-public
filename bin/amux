@@ -11,7 +11,7 @@ set -euo pipefail
 # The one version number: amux and this repository's release (VERSION, README and
 # CHANGELOG say the same; tools/selftest checks). amux-doctor and tools/selftest read the
 # next line with sed: keep it exactly CC_VERSION="X.Y.Z", with nothing after it.
-CC_VERSION="0.8.6"
+CC_VERSION="0.8.7"
 _RESUME_TARGET=""
 _RESUME_SKIPPED=""
 
@@ -5201,6 +5201,8 @@ ${BOLD}Info:${RESET}
   amux info <name> [--porcelain | --json]   Session config details (one line / the box's JSON object)
   amux info --dir <folder>       The sessions registered for a folder (--porcelain: one line each, for scripts)
   amux origin [<name>] [--host]  Box/user/lane you last attached FROM (key=value; inside a session = this one)
+  amux recent [N] [<box,box>|--all]  The N sessions (default 10) you used last, newest first: last attach or
+                                 keystroke; the one you are typing in comes first ("now"). --all = every machine in one list
   amux flushdns [<box>...]       Flush the DNS cache here, or on <box> over ssh (macOS, Linux, Windows), and show
                                  what the system resolver says for api.anthropic.com before and after: for "Could
                                  not resolve host" while the internet works. Never sudo amux flushdns: it runs sudo
@@ -5226,7 +5228,7 @@ ${BOLD}Companion utilities${RESET} (separate commands; each has -h):
   ccjump                         Fuzzy-pick any active session anywhere and jump to it
   amux-rename [-n] <old> <new>   Same as amux rename
   amux-rm-stopped                Remove every stopped session (shows the list, asks first)
-  amux-search, amux-color        Same as amux search, amux color
+  amux-search, amux-color, amux-recent  Same as amux search, amux color, amux recent
   amux-sandbox explain           What --net-sandbox / --full-sandbox allow, per agent
   amux-config, amux-doctor       Add, test and rotate the machines you drive · what this machine can do
   amux-ls                        This machine's sessions through its dashboard API, numbered like amux ls
@@ -6169,6 +6171,10 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
     stop|kill)        shift; cmd_stop "$@" ;;
     rm|remove|del)    shift; cmd_rm "$@" ;;
     rmnum)            shift; cmd_rmnum "$@" ;;
+    recent)           shift
+                      command -v amux-recent >/dev/null 2>&1 \
+                        || die "recent needs amux-recent, which is not on PATH on this box (install.sh links the companions into ~/.local/bin)"
+                      exec amux-recent "$@" ;;
     search|find)      shift
                       command -v amux-search >/dev/null 2>&1 \
                         || die "search needs amux-search, which is not on PATH on this box (install.sh links the companions into ~/.local/bin)"

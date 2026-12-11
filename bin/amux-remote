@@ -1888,6 +1888,8 @@ ${BOLD}Commands${RESET} ${DIM}(after the box name)${RESET}
   ${CYAN}models${RESET}                  not served by the API (it reads the box's agent configs): $ME <box> --ssh models
   ${CYAN}flushdns${RESET}                flush the box's DNS cache over ssh and show api.anthropic.com before and after
                           ${DIM}(== amux flushdns <box>; any ssh alias works, Windows too; sudo runs there)${RESET}
+  ${CYAN}recent${RESET} [N]              the N sessions (default 10) you used last on the box, newest first
+                          ${DIM}(== amux recent [N] <box>; every box at once: amux recent --all)${RESET}
   ${CYAN}url${RESET}                     print the box's server URL
   ${CYAN}curl${RESET} <path> [args...]   raw authenticated GET against the API
   ${CYAN}box${RESET}                     print the configured box name this spelling resolves to
@@ -2012,7 +2014,7 @@ fi
 BOX_ENV="$AMUX_REMOTES_DIR/$BOX.env"
 if [[ ! -f "$BOX_ENV" ]]; then
   # A leading subcommand (the common slip now that a box is mandatory) lands here.
-  case " ls list pick choose attach a peek send exec run register reg start stop rm remove del info meta curl url provider account acct model models full-access flushdns dir pin rename mv box resolve " in
+  case " ls list pick choose attach a peek send recent exec run register reg start stop rm remove del info meta curl url provider account acct model models full-access flushdns dir pin rename mv box resolve " in
     *" $BOX "*) die "a box is required first: try '$ME <box> $BOX …' — boxes: $(list_boxes)" ;;
   esac
   # One machine has several SSH names — a LAN alias, a tailnet twin, a couple of
@@ -2085,6 +2087,8 @@ case "$cmd" in
   rename|mv)     cmd_rename "$@" ;;
   models)        echo "${RED}error:${RESET} models lists what $BOX's agents accept, from its own config files, which the API does not serve — ask it over ssh: $ME $BOX_ARG --ssh models" >&2; exit 2 ;;
   curl)          cmd_curl "$@" ;;
+  recent)        command -v amux-recent >/dev/null 2>&1 || die "recent needs amux-recent on PATH (install.sh links it)"
+                 exec amux-recent "$@" "$BOX" ;;
   box|resolve)   echo "$BOX" ;;   # the configured name this spelling resolved to (myhost-01 -> myhost)
   url)           require_config; echo "$AMUX_URL" ;;
   ""|help|-h|--help) usage ;;
@@ -2099,7 +2103,7 @@ case "$cmd" in
       (( _rc == 1 )) || exit 1        # several names match, or the box did not answer
       _names=$_n
     fi
-    _cmds="ls list pick choose attach peek send exec run register reg start stop rm remove del info meta provider account acct model models full-access flushdns dir pin rename mv curl box resolve url help"
+    _cmds="ls list pick choose attach peek send recent exec run register reg start stop rm remove del info meta provider account acct model models full-access flushdns dir pin rename mv curl box resolve url help"
     _s=""; command -v amux >/dev/null 2>&1 && _s=$(amux __did-you-mean remote - "$cmd" $_cmds $_names 2>/dev/null || true)
     if [[ "$cmd" == -* ]]; then
       echo "${RED}error:${RESET} $ME $BOX_ARG: unknown option '$cmd'$_s (try: $ME help)" >&2

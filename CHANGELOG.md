@@ -2,6 +2,10 @@
 
 What changed in each release of amux-nui-public, newest first. From 0.3.0 on, every release is a git tag (`v0.3.1`) and a tarball on the [download page](https://amux.nuilab.org/download/).
 
+## 0.8.7 — 2026-12-11
+
+- **`amux recent` lists the sessions you used last**, newest first. "Used" means you attached to the session, or typed in it while attached, so the session you are typing in comes first, marked `now`. Sessions you never attached to are left out. `amux recent 20` shows 20 (default 10). `amux recent --all` lists every machine you drive in one list, by time, and `amux recent 5 laptop` (or `amux -H laptop recent 5`) lists one machine. Each row shows the session's `amux ls` row, so `amux <row>` (or `amux -H <machine> <row>`) opens it, and where you last attached from. The server's `/api/sessions` rows now carry `used_at`, `attached`, `origin` and `origin_lane`, which is how other machines are asked; a machine whose amux is older than 0.8.7 is named and left out.
+
 ## 0.8.6 — 2026-12-09
 
 - **`-- mosh` is caught.** After `--`, a word goes to the agent (it becomes its first prompt when amux starts it), so `amux -H box1 start api -- mosh` attached over plain ssh, and on a stopped session it would have sent "mosh" to the agent as a prompt. One of amux's own options written as a plain word, right after `--` or with no dashes (`mosh`, `cc`, `plain`, `fresh`, `no-attach`, …), is now refused with the option named, before anything is registered, started or sent: `start`, `exec`, `attach` and `amux up`, here and on another machine. The resume words stay allowed; `continue` is a fair first prompt.
